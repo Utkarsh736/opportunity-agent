@@ -1,0 +1,21 @@
+services:
+  api:
+    build: .
+    env_file: .env
+    ports: ["8000:8000"]
+    volumes: ["opportunity_data:/app/data"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 20s
+      timeout: 3s
+      retries: 3
+  ui:
+    build: .
+    command: ["streamlit", "run", "src/opportunity_agent/ui.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
+    environment: ["API_URL=http://api:8000"]
+    ports: ["8501:8501"]
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  opportunity_data:

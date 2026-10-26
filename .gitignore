@@ -12,3 +12,8 @@ data/*.db
 data/*.sqlite*
 .streamlit/secrets.toml
 .DS_Store
+
+# Python packaging artifacts
+*.egg-info/
+dist/
+build/

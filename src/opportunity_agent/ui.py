@@ -1,0 +1,69 @@
+import json
+import os
+import requests
+import streamlit as st
+
+API_URL = os.getenv("API_URL", "http://localhost:8000")
+st.set_page_config(page_title="Opportunity Agent", layout="wide")
+st.title("Opportunity Agent")
+st.caption("Evidence-based job and freelance matching · deterministic baseline · optional free-tier LLM")
+with st.sidebar:
+    st.header("Your profile")
+    headline = st.text_input("Headline", "Applied AI/ML Engineer")
+    skills_raw = st.text_area("Skills (comma-separated)", "Python, PyTorch, TensorFlow, NLP, computer vision, RAG, LLMs, FastAPI, Docker, MLflow")
+    experience = st.text_area("Experience summary", "Project-based AI/ML work; deep learning, computer vision, NLP, RAG and agentic applications.")
+    roles_raw = st.text_input("Preferred roles", "AI/ML Engineer, Data Scientist, Applied Scientist")
+    locations_raw = st.text_input("Locations", "India, Remote")
+    min_score = st.slider("Minimum match score", 0.0, 1.0, 0.25, 0.05)
+profile = {"headline": headline, "skills": [x.strip() for x in skills_raw.split(",") if x.strip()],
+           "experience": experience, "preferred_roles": [x.strip() for x in roles_raw.split(",") if x.strip()],
+           "location_preferences": [x.strip() for x in locations_raw.split(",") if x.strip()], "minimum_match_score": min_score}
+left, right = st.columns(2)
+with left:
+    st.subheader("Add opportunity")
+    with st.form("manual_opportunity"):
+        title = st.text_input("Title")
+        company = st.text_input("Company")
+        url = st.text_input("HTTPS URL")
+        kind = st.selectbox("Type", ["job", "freelance", "contract", "internship"])
+        location = st.text_input("Location", "Remote")
+        description = st.text_area("Description", height=180)
+        submitted = st.form_submit_button("Save opportunity")
+        if submitted:
+            payload = {"title": title, "company": company or "Unknown", "url": url, "description": description,
+                       "opportunity_type": kind, "location": location, "source": "manual", "skills": []}
+            try:
+                r = requests.post(f"{API_URL}/opportunities", json=payload, timeout=15)
+                if r.ok: st.success(r.json())
+                else: st.error(r.text)
+            except requests.RequestException as e: st.error(str(e))
+with right:
+    st.subheader("Discover from public ATS boards")
+    with st.form("ingest"):
+        provider = st.selectbox("Provider", ["greenhouse", "lever"])
+        company_name = st.text_input("Display company name")
+        slug = st.text_input("Board token / company slug")
+        ingest_submit = st.form_submit_button("Fetch public listings")
+        if ingest_submit:
+            try:
+                r = requests.post(f"{API_URL}/ingest", json={"provider": provider, "company": company_name, "board_or_slug": slug}, timeout=60)
+                if r.ok: st.success(r.json())
+                else: st.error(r.text)
+            except requests.RequestException as e: st.error(str(e))
+st.divider()
+if st.button("Rank all opportunities", type="primary"):
+    try:
+        response = requests.post(f"{API_URL}/rank", params={"limit": 500}, json=profile, timeout=60)
+        response.raise_for_status()
+        rows = response.json()
+        if not rows: st.info("No opportunities yet. Add one or ingest a public board.")
+        for row in rows:
+            op, match = row["opportunity"], row["match"]
+            with st.expander(f"{match['score']:.0%} · {op['title']} — {op['company']} · {op['opportunity_type']}"):
+                st.markdown(f"[{op['title']}]({op['url']})")
+                st.write(match["rationale"])
+                st.write("Matched skills:", ", ".join(match["matched_skills"]) or "None detected")
+                st.write("Potential gaps:", ", ".join(match["missing_skills"]) or "None listed")
+                if match["risks"]: st.warning(" · ".join(match["risks"]))
+                st.caption(match["recommended_action"])
+    except requests.RequestException as e: st.error(f"API unavailable: {e}")

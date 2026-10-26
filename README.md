@@ -68,3 +68,15 @@ See [evaluation plan](docs/EVALUATION.md) and [operations checklist](docs/OPERAT
 ## Important limitations
 
 This is a runnable MVP scaffold, not yet a production-secure multi-user service. It currently uses SQLite and lexical TF-IDF retrieval rather than a vector database; RAGAS is documented as a next step once grounded generation and reviewed labels exist. No platform scraping, automatic applications, or unsupported salary/legitimacy claims are made. Ranking is a prioritization aid, not a hiring decision.
+
+## One-shot agentic workflow
+
+`POST /workflow/run` coordinates discovery, validation/deduplication, ranking, and optional LLM explanations for the top results. Example:
+
+```bash
+curl -X POST http://localhost:8000/workflow/run \\
+  -H 'Content-Type: application/json' \\
+  -d '{"profile":{"headline":"Applied AI/ML Engineer","skills":["Python","PyTorch","RAG","NLP"],"experience":"Built ML and LLM projects","preferred_roles":["AI/ML Engineer"]},"sources":[{"provider":"greenhouse","company":"Example Co","board_or_slug":"exampleco"}],"limit":100,"explain_top_n":5}'
+```
+
+The workflow is intentionally bounded (maximum 20 source requests per run and 10 LLM explanations) to limit accidental API usage. The LLM is an optional explanation agent only; the score remains deterministic and auditable.

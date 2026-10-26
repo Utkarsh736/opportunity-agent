@@ -9,6 +9,7 @@ from ..guardrails import validate_opportunity, GuardrailError, sanitize_untruste
 from ..matching.ranker import rank
 from ..ingestion.greenhouse import fetch_greenhouse
 from ..ingestion.lever import fetch_lever
+from ..agents.llm import explain_match
 from ..observability.metrics import REQUESTS, RANK_LATENCY, INGESTED, GUARDRAIL_BLOCKS, metrics_response
 
 app = FastAPI(title="Opportunity Agent API", version="0.1.0", description="Discover and rank job/freelance opportunities.")
@@ -98,3 +99,56 @@ def rank_opportunities(profile: ResumeProfile, limit: int = 100):
     RANK_LATENCY.observe(time.perf_counter() - started)
     db.log_event("ranking_completed", {"count": len(results), "profile_skills": len(profile.skills)})
     return results
+
+
+class WorkflowSource(BaseModel):
+    provider: str
+    company: str
+    board_or_slug: str
+
+class WorkflowRequest(BaseModel):
+    profile: ResumeProfile
+    sources: list[WorkflowSource] = []
+    limit: int = 100
+    explain_top_n: int = 5
+
+@app.post("/workflow/run")
+async def run_workflow(req: WorkflowRequest):
+    """Orchestrate discovery -> guardrails/dedup -> match/rank -> optional explanations."""
+    source_results = []
+    for source in req.sources[:20]:
+        try:
+            if source.provider == "greenhouse":
+                fetched = await fetch_greenhouse(source.board_or_slug, source.company)
+            elif source.provider == "lever":
+                fetched = await fetch_lever(source.board_or_slug, source.company)
+            else:
+                source_results.append({"provider": source.provider, "error": "unsupported provider"})
+                continue
+            created = 0
+            for item in fetched:
+                try:
+                    item = validate_opportunity(item)
+                    item.description = sanitize_untrusted_text(item.description)
+                    if db.upsert_opportunity(item) is not None:
+                        created += 1
+                        INGESTED.labels(item.source).inc()
+                except GuardrailError as exc:
+                    GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
+            source_results.append({"provider": source.provider, "fetched": len(fetched), "created": created})
+        except Exception as exc:
+            source_results.append({"provider": source.provider, "error": type(exc).__name__})
+    ranked = rank_opportunities(req.profile, req.limit)
+    explanations = 0
+    for row in ranked[:max(0, min(req.explain_top_n, 10))]:
+        try:
+            explanation = await explain_match(req.profile.model_dump(), row["opportunity"], row["match"])
+            if explanation:
+                row["llm_explanation"] = explanation
+                explanations += 1
+        except Exception:
+            row["llm_explanation"] = None
+    db.log_event("workflow_completed", {"sources": len(req.sources), "ranked": len(ranked), "explanations": explanations})
+    return {"workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],
+            "sources": source_results, "ranked_count": len(ranked), "llm_explanations": explanations,
+            "results": ranked}

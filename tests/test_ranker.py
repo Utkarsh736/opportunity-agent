@@ -14,3 +14,24 @@ def test_rank_has_a_bounded_score():
     result = rank(ResumeProfile(skills=["Python"]), Opportunity(id=1, title="Python Engineer",
         company="A", url="https://example.com/a", description="Python engineering"))
     assert 0 <= result.score <= 1
+
+
+def test_flags_missing_company_and_description():
+    result = rank(ResumeProfile(skills=["Python"]), Opportunity(id=1, title="Python Engineer",
+        company="Unknown", url="https://example.com/a", description=""))
+    assert "Company identity is missing or unverified" in result.risks
+    assert "Description is missing; match confidence is limited" in result.risks
+
+
+def test_flags_freelance_without_budget():
+    result = rank(ResumeProfile(skills=["Python"]), Opportunity(id=1, title="Freelance Python Developer",
+        company="Acme", url="https://example.com/a", description="Build Python services",
+        opportunity_type="freelance"))
+    assert "Compensation or budget is not explicit" in result.risks
+
+
+def test_reports_missing_skills():
+    result = rank(ResumeProfile(skills=["Python"]), Opportunity(id=1, title="ML Engineer",
+        company="Acme", url="https://example.com/a", description="Python and PyTorch",
+        skills=["Python", "PyTorch"]))
+    assert result.missing_skills == ["pytorch"]

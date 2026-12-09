@@ -1,5 +1,7 @@
 import httpx
+
 from ..models import OpportunityIn
+
 
 async def fetch_lever(company_slug: str, company: str) -> list[OpportunityIn]:
     """Fetch public Lever postings for a company slug."""

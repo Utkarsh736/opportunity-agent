@@ -1,7 +1,9 @@
 import re
+
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from ..models import ResumeProfile, Opportunity, MatchResult
+
+from ..models import MatchResult, Opportunity, ResumeProfile
 
 TOKEN = re.compile(r"[a-zA-Z][a-zA-Z0-9+#.-]{1,}")
 

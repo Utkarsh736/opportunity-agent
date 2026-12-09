@@ -1,5 +1,7 @@
 import httpx
+
 from ..models import OpportunityIn
+
 
 async def fetch_greenhouse(board_token: str, company: str) -> list[OpportunityIn]:
     """Fetch a public Greenhouse board. Use only for boards you are permitted to query."""

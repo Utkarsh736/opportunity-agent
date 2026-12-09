@@ -1,5 +1,7 @@
 import httpx
+
 from ..config import settings
+
 
 async def explain_match(profile: dict, opportunity: dict, deterministic_result: dict) -> str | None:
     """Optional OpenAI-compatible free-tier provider. Ranking never depends on LLM availability."""

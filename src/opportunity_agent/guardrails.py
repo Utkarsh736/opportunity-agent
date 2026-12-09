@@ -1,4 +1,5 @@
 from urllib.parse import urlparse
+
 from .config import settings
 from .models import OpportunityIn
 

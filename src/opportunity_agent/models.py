@@ -1,9 +1,10 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+
 from pydantic import BaseModel, Field, HttpUrl
 
 
 def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class ResumeProfile(BaseModel):
@@ -29,7 +30,7 @@ class OpportunityIn(BaseModel):
     skills: list[str] = Field(default_factory=list)
 
 
-class Opportunity( OpportunityIn):
+class Opportunity(OpportunityIn):
     id: int
     created_at: datetime = Field(default_factory=utcnow)
 

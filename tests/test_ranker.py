@@ -1,5 +1,6 @@
-from opportunity_agent.models import ResumeProfile, Opportunity
 from opportunity_agent.matching.ranker import rank
+from opportunity_agent.models import Opportunity, ResumeProfile
+
 
 def test_relevant_role_scores_above_unrelated_role():
     profile = ResumeProfile(skills=["Python", "PyTorch", "RAG", "NLP"], preferred_roles=["AI/ML Engineer"])

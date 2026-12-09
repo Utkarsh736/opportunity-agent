@@ -1,16 +1,23 @@
 import time
+
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import Response
 from pydantic import BaseModel, Field
+
 from .. import db
+from ..agents.llm import explain_match
 from ..config import settings
-from ..models import ResumeProfile, OpportunityIn, Opportunity, RankedOpportunity
-from ..guardrails import validate_opportunity, GuardrailError, sanitize_untrusted_text
-from ..matching.ranker import rank
+from ..guardrails import GuardrailError, sanitize_untrusted_text, validate_opportunity
 from ..ingestion.greenhouse import fetch_greenhouse
 from ..ingestion.lever import fetch_lever
-from ..agents.llm import explain_match
-from ..observability.metrics import REQUESTS, RANK_LATENCY, INGESTED, GUARDRAIL_BLOCKS, metrics_response
+from ..matching.ranker import rank
+from ..models import Opportunity, OpportunityIn, RankedOpportunity, ResumeProfile
+from ..observability.metrics import (
+    GUARDRAIL_BLOCKS,
+    INGESTED,
+    RANK_LATENCY,
+    REQUESTS,
+    metrics_response,
+)
 
 app = FastAPI(title="Opportunity Agent API", version="0.1.0", description="Discover and rank job/freelance opportunities.")
 
@@ -136,7 +143,7 @@ async def run_workflow(req: WorkflowRequest):
                 except GuardrailError as exc:
                     GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
             source_results.append({"provider": source.provider, "fetched": len(fetched), "created": created})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate a single failing source
             source_results.append({"provider": source.provider, "error": type(exc).__name__})
     ranked = rank_opportunities(req.profile, req.limit)
     explanations = 0
@@ -146,7 +153,7 @@ async def run_workflow(req: WorkflowRequest):
             if explanation:
                 row["llm_explanation"] = explanation
                 explanations += 1
-        except Exception:
+        except Exception:  # noqa: BLE001 - explanations are optional and must not fail the run
             row["llm_explanation"] = None
     db.log_event("workflow_completed", {"sources": len(req.sources), "ranked": len(ranked), "explanations": explanations})
     return {"workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],

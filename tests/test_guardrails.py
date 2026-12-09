@@ -1,6 +1,12 @@
 import pytest
+
+from opportunity_agent.guardrails import (
+    GuardrailError,
+    sanitize_untrusted_text,
+    validate_opportunity,
+)
 from opportunity_agent.models import OpportunityIn
-from opportunity_agent.guardrails import validate_opportunity, GuardrailError, sanitize_untrusted_text
+
 
 def test_rejects_http_url():
     item = OpportunityIn(title="ML Engineer", url="http://example.com/job")

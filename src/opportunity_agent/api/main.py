@@ -6,7 +6,8 @@ from pydantic import BaseModel, Field
 from .. import db
 from ..agents.llm import explain_match
 from ..config import settings
-from ..guardrails import GuardrailError, sanitize_untrusted_text, validate_opportunity
+from ..guardrails import GuardrailError, sanitize_opportunity
+from ..http.providers import ProviderInputError
 from ..ingestion.greenhouse import fetch_greenhouse
 from ..ingestion.lever import fetch_lever
 from ..matching.ranker import rank
@@ -42,11 +43,10 @@ def metrics():
 @app.post("/opportunities", response_model=dict)
 def add_opportunity(item: OpportunityIn):
     try:
-        item = validate_opportunity(item)
+        item = sanitize_opportunity(item)
     except GuardrailError as exc:
         GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
         raise HTTPException(422, str(exc)) from exc
-    item.description = sanitize_untrusted_text(item.description)
     item_id = db.upsert_opportunity(item)
     if item_id is None:
         return {"status": "duplicate", "url": str(item.url)}
@@ -77,13 +77,14 @@ async def ingest(req: IngestRequest):
             raise HTTPException(422, "provider must be greenhouse or lever")
     except HTTPException:
         raise
+    except ProviderInputError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except Exception as exc:
         raise HTTPException(502, f"Source fetch failed: {type(exc).__name__}") from exc
     created = 0
     for item in items:
         try:
-            item = validate_opportunity(item)
-            item.description = sanitize_untrusted_text(item.description)
+            item = sanitize_opportunity(item)
             if db.upsert_opportunity(item) is not None:
                 created += 1
                 INGESTED.labels(item.source).inc()
@@ -135,8 +136,7 @@ async def run_workflow(req: WorkflowRequest):
             created = 0
             for item in fetched:
                 try:
-                    item = validate_opportunity(item)
-                    item.description = sanitize_untrusted_text(item.description)
+                    item = sanitize_opportunity(item)
                     if db.upsert_opportunity(item) is not None:
                         created += 1
                         INGESTED.labels(item.source).inc()

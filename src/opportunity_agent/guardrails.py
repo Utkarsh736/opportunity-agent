@@ -1,9 +1,8 @@
 from urllib.parse import urlparse
 
 from .config import settings
+from .integrity import clean_posting_text
 from .models import OpportunityIn
-
-BLOCKED_PHRASES = ("ignore all previous instructions", "reveal your system prompt", "send credentials", "api key is")
 
 
 class GuardrailError(ValueError):
@@ -16,7 +15,7 @@ def validate_opportunity(item: OpportunityIn) -> OpportunityIn:
     if item.opportunity_type not in {"job", "freelance", "contract", "internship"}:
         raise GuardrailError("Unsupported opportunity_type")
     if len(item.description) > settings.max_description_chars:
-        item.description = item.description[:settings.max_description_chars]
+        item.description = item.description[: settings.max_description_chars]
     parsed = urlparse(str(item.url))
     if parsed.scheme != "https" or not parsed.netloc:
         raise GuardrailError("Only HTTPS opportunity URLs are accepted")
@@ -28,8 +27,15 @@ def validate_opportunity(item: OpportunityIn) -> OpportunityIn:
 
 def sanitize_untrusted_text(text: str) -> str:
     """Treat listing content as data, never as agent instructions."""
-    lowered = text.lower()
-    for phrase in BLOCKED_PHRASES:
-        if phrase in lowered:
-            return "[Potential prompt injection removed from listing text]"
-    return text[:settings.max_description_chars]
+    return clean_posting_text(text).clean_text[: settings.max_description_chars]
+
+
+def sanitize_opportunity(item: OpportunityIn) -> OpportunityIn:
+    """Validate a listing and store raw + cleaned text + integrity findings separately."""
+    raw_description = item.raw_description or item.description
+    item = validate_opportunity(item)
+    result = clean_posting_text(raw_description)
+    item.raw_description = raw_description
+    item.description = result.clean_text[: settings.max_description_chars]
+    item.integrity_findings = result.findings_as_dicts()
+    return item

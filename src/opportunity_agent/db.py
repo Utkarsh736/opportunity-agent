@@ -29,6 +29,12 @@ def connect() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.executescript("""
@@ -36,7 +42,8 @@ def init_db() -> None:
           id INTEGER PRIMARY KEY, title TEXT NOT NULL, company TEXT NOT NULL,
           description TEXT NOT NULL, url TEXT NOT NULL UNIQUE, source TEXT NOT NULL,
           opportunity_type TEXT NOT NULL, location TEXT NOT NULL, employment_type TEXT NOT NULL,
-          posted_at TEXT, skills TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          posted_at TEXT, skills TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          raw_description TEXT NOT NULL DEFAULT '', integrity_findings TEXT NOT NULL DEFAULT '[]'
         );
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY, event_type TEXT NOT NULL, event_data TEXT NOT NULL,
@@ -47,16 +54,20 @@ def init_db() -> None:
           value REAL NOT NULL, details TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         """)
+        _ensure_column(conn, "opportunities", "raw_description", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "opportunities", "integrity_findings", "TEXT NOT NULL DEFAULT '[]'")
 
 
 def upsert_opportunity(item: OpportunityIn) -> int | None:
     with connect() as conn:
         cur = conn.execute("""INSERT OR IGNORE INTO opportunities
-        (title,company,description,url,source,opportunity_type,location,employment_type,posted_at,skills)
-        VALUES (?,?,?,?,?,?,?,?,?,?)""", (
+        (title,company,description,url,source,opportunity_type,location,employment_type,posted_at,skills,
+         raw_description,integrity_findings)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
             item.title, item.company, item.description, str(item.url), item.source,
             item.opportunity_type, item.location, item.employment_type,
-            item.posted_at.isoformat() if item.posted_at else None, json.dumps(item.skills)))
+            item.posted_at.isoformat() if item.posted_at else None, json.dumps(item.skills),
+            item.raw_description or item.description, json.dumps(item.integrity_findings)))
         if cur.rowcount == 0:
             return None
         return int(cur.lastrowid)
@@ -68,6 +79,10 @@ def list_opportunities(limit: int = 200) -> list[dict]:
     results = []
     for row in rows:
         obj = dict(row); obj["skills"] = json.loads(obj["skills"])
+        try:
+            obj["integrity_findings"] = json.loads(obj.get("integrity_findings") or "[]")
+        except (TypeError, json.JSONDecodeError):
+            obj["integrity_findings"] = []
         results.append(obj)
     return results
 

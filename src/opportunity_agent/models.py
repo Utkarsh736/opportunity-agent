@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import Any
 
 from pydantic import BaseModel, Field, HttpUrl
 
@@ -28,6 +29,8 @@ class OpportunityIn(BaseModel):
     employment_type: str = "Unspecified"
     posted_at: datetime | None = None
     skills: list[str] = Field(default_factory=list)
+    raw_description: str = ""
+    integrity_findings: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class Opportunity(OpportunityIn):

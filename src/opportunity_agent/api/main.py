@@ -147,7 +147,7 @@ async def run_workflow(req: WorkflowRequest):
             source_results.append({"provider": source.provider, "error": type(exc).__name__})
     ranked = rank_opportunities(req.profile, req.limit)
     explanations = 0
-    for row in ranked[:max(0, min(req.explain_top_n, 10))]:
+    for row in ranked[:max(0, min(req.explain_top_n, settings.llm_max_explanations))]:
         try:
             explanation = await explain_match(req.profile.model_dump(), row["opportunity"], row["match"])
             if explanation:

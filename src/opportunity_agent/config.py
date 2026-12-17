@@ -14,6 +14,15 @@ class Settings(BaseSettings):
     http_max_retries: int = 2
     min_match_score: float = 0.25
     allowed_source_domains: str = ""
+    api_token: str = ""
+    llm_send_profile: bool = False
+    llm_max_tokens: int = 300
+    llm_max_description_chars: int = 4000
+    llm_max_explanations: int = 5
+    privacy_protected_values: str = ""
+    privacy_block_emails: bool = True
+    privacy_block_phones: bool = True
+    privacy_block_profile_urls: bool = True
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

@@ -5,7 +5,7 @@ A modular starter for discovering job and freelance opportunities, matching them
 ## What is included
 
 - FastAPI service and Streamlit UI
-- Public ATS ingestion adapters for Greenhouse and Lever, plus manual freelance/job entry
+- Pluggable provider framework (`providers/`) with registry, `detect(entry)`, `fetch(entry, ctx)`, and a normalized `Job` contract (identity, locations/country, workplace/employment type, salary, language, requisition id, source metadata), plus Greenhouse/Lever providers and manual freelance/job entry
 - SSRF-safe outbound HTTP client (HTTPS-only, public-IP validation, pinned DNS connect, redirect revalidation, body caps, bounded retries)
 - Posting integrity guard (hidden HTML and invisible Unicode stripping, prompt-injection flags, raw + cleaned provenance, untrusted-input envelope)
 - Outbound LLM privacy guard and strict-schema explanation gateway (no profile sent by default)
@@ -59,7 +59,7 @@ curl -X POST http://localhost:8000/ingest \
   -d '{"provider":"greenhouse","company":"Example Co","board_or_slug":"exampleco"}'
 ```
 
-Lever example: `{"provider":"lever","company":"Example Co","board_or_slug":"exampleco"}`. Board tokens/slugs are company-specific. Freelance opportunities can be entered manually until an approved source adapter is configured.
+Lever example: `{"provider":"lever","company":"Example Co","board_or_slug":"exampleco"}`. You can also omit `provider` and pass a supported board `url` so the registry auto-detects it. Board tokens/slugs are company-specific. Providers return a normalized `Job` independent of ATS envelope details; empty result containers return `[]`, unexpected envelopes raise a descriptive error naming keys/types, and malformed rows are skipped individually without failing the source. Freelance opportunities can be entered manually until an approved source adapter is configured.
 
 ## Evaluation and load testing
 

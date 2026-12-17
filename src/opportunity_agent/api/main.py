@@ -5,7 +5,7 @@ import secrets
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -21,8 +21,6 @@ from ..config import settings
 from ..guardrails import GuardrailError, sanitize_opportunity
 from ..http.errors import SafeHTTPError
 from ..http.providers import ProviderInputError
-from ..ingestion.greenhouse import fetch_greenhouse
-from ..ingestion.lever import fetch_lever
 from ..matching.ranker import rank
 from ..models import Opportunity, OpportunityIn, RankedOpportunity, ResumeProfile
 from ..observability.metrics import (
@@ -32,6 +30,7 @@ from ..observability.metrics import (
     REQUESTS,
     metrics_response,
 )
+from ..providers import SourceEntry, registry
 
 PUBLIC_PATHS = {"/health"}
 _STATUS_CODES = {
@@ -152,17 +151,19 @@ async def lifespan(_: FastAPI):
 class IngestRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["greenhouse", "lever"] = Field(description="greenhouse or lever")
-    company: str = Field(max_length=300)
-    board_or_slug: str = Field(min_length=1, max_length=64)
+    provider: str | None = Field(default=None, max_length=64, description="Provider id or omit to auto-detect")
+    company: str = Field(default="Unknown", max_length=300)
+    board_or_slug: str = Field(default="", max_length=128)
+    url: str | None = Field(default=None, max_length=2000)
 
 
 class WorkflowSource(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["greenhouse", "lever"]
-    company: str = Field(max_length=300)
-    board_or_slug: str = Field(min_length=1, max_length=64)
+    provider: str | None = Field(default=None, max_length=64)
+    company: str = Field(default="Unknown", max_length=300)
+    board_or_slug: str = Field(default="", max_length=128)
+    url: str | None = Field(default=None, max_length=2000)
 
 
 class WorkflowRequest(BaseModel):
@@ -280,17 +281,22 @@ def create_app() -> FastAPI:
 
     @application.post("/ingest")
     async def ingest(req: IngestRequest) -> dict[str, Any]:
+        entry = SourceEntry(
+            provider=req.provider,
+            company=req.company,
+            board_slug=req.board_or_slug,
+            url=req.url,
+        )
         try:
-            if req.provider == "greenhouse":
-                items = await fetch_greenhouse(req.board_or_slug, req.company)
-            else:
-                items = await fetch_lever(req.board_or_slug, req.company)
+            provider = registry.resolve(entry)
+            jobs = await provider.fetch(entry)
         except ProviderInputError as exc:
             raise HTTPException(422, str(exc)) from exc
         except SafeHTTPError as exc:
             raise HTTPException(502, f"Source fetch failed ({exc.code})") from exc
         except Exception as exc:
             raise HTTPException(502, "Source fetch failed") from exc
+        items = [job.to_opportunity() for job in jobs]
         created = 0
         for item in items:
             try:
@@ -302,9 +308,9 @@ def create_app() -> FastAPI:
                 GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
         db.log_event(
             "ingestion_completed",
-            {"provider": req.provider, "fetched": len(items), "created": created},
+            {"provider": provider.id, "fetched": len(items), "created": created},
         )
-        return {"fetched": len(items), "created": created}
+        return {"provider": provider.id, "fetched": len(items), "created": created}
 
     @application.post("/rank")
     def rank_opportunities(
@@ -334,11 +340,18 @@ def create_app() -> FastAPI:
         """Orchestrate discovery -> guardrails/dedup -> match/rank -> optional explanations."""
         source_results: list[dict[str, Any]] = []
         for source in req.sources:
+            provider_name = source.provider or "auto"
             try:
-                if source.provider == "greenhouse":
-                    fetched = await fetch_greenhouse(source.board_or_slug, source.company)
-                else:
-                    fetched = await fetch_lever(source.board_or_slug, source.company)
+                entry = SourceEntry(
+                    provider=source.provider,
+                    company=source.company,
+                    board_slug=source.board_or_slug,
+                    url=source.url,
+                )
+                provider = registry.resolve(entry)
+                provider_name = provider.id
+                jobs = await provider.fetch(entry)
+                fetched = [job.to_opportunity() for job in jobs]
                 created = 0
                 for item in fetched:
                     try:
@@ -349,14 +362,14 @@ def create_app() -> FastAPI:
                     except GuardrailError as exc:
                         GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
                 source_results.append(
-                    {"provider": source.provider, "fetched": len(fetched), "created": created}
+                    {"provider": provider_name, "fetched": len(fetched), "created": created}
                 )
             except ProviderInputError:
-                source_results.append({"provider": source.provider, "error": "invalid_provider_input"})
+                source_results.append({"provider": provider_name, "error": "invalid_provider_input"})
             except SafeHTTPError as exc:
-                source_results.append({"provider": source.provider, "error": exc.code})
+                source_results.append({"provider": provider_name, "error": exc.code})
             except Exception as exc:  # noqa: BLE001 - isolate a single failing source
-                source_results.append({"provider": source.provider, "error": type(exc).__name__})
+                source_results.append({"provider": provider_name, "error": type(exc).__name__})
         ranked = rank_opportunities(req.profile, req.limit)
         explanations = 0
         max_explanations = max(0, min(req.explain_top_n, settings.llm_max_explanations))

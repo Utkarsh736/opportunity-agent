@@ -35,6 +35,15 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, definition
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
+def _json_load(raw: object, fallback: object) -> object:
+    if not isinstance(raw, str) or not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except (TypeError, json.JSONDecodeError):
+        return fallback
+
+
 def init_db() -> None:
     with connect() as conn:
         conn.executescript("""
@@ -43,7 +52,10 @@ def init_db() -> None:
           description TEXT NOT NULL, url TEXT NOT NULL UNIQUE, source TEXT NOT NULL,
           opportunity_type TEXT NOT NULL, location TEXT NOT NULL, employment_type TEXT NOT NULL,
           posted_at TEXT, skills TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          raw_description TEXT NOT NULL DEFAULT '', integrity_findings TEXT NOT NULL DEFAULT '[]'
+          raw_description TEXT NOT NULL DEFAULT '', integrity_findings TEXT NOT NULL DEFAULT '[]',
+          locations TEXT NOT NULL DEFAULT '[]', country TEXT, workplace_type TEXT, salary TEXT,
+          language TEXT, listing_identity TEXT, requisition_id TEXT,
+          source_metadata TEXT NOT NULL DEFAULT '{}'
         );
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY, event_type TEXT NOT NULL, event_data TEXT NOT NULL,
@@ -56,18 +68,31 @@ def init_db() -> None:
         """)
         _ensure_column(conn, "opportunities", "raw_description", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "opportunities", "integrity_findings", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "opportunities", "locations", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "opportunities", "country", "TEXT")
+        _ensure_column(conn, "opportunities", "workplace_type", "TEXT")
+        _ensure_column(conn, "opportunities", "salary", "TEXT")
+        _ensure_column(conn, "opportunities", "language", "TEXT")
+        _ensure_column(conn, "opportunities", "listing_identity", "TEXT")
+        _ensure_column(conn, "opportunities", "requisition_id", "TEXT")
+        _ensure_column(conn, "opportunities", "source_metadata", "TEXT NOT NULL DEFAULT '{}'")
 
 
 def upsert_opportunity(item: OpportunityIn) -> int | None:
     with connect() as conn:
         cur = conn.execute("""INSERT OR IGNORE INTO opportunities
         (title,company,description,url,source,opportunity_type,location,employment_type,posted_at,skills,
-         raw_description,integrity_findings)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
+         raw_description,integrity_findings,locations,country,workplace_type,salary,language,
+         listing_identity,requisition_id,source_metadata)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
             item.title, item.company, item.description, str(item.url), item.source,
             item.opportunity_type, item.location, item.employment_type,
             item.posted_at.isoformat() if item.posted_at else None, json.dumps(item.skills),
-            item.raw_description or item.description, json.dumps(item.integrity_findings)))
+            item.raw_description or item.description, json.dumps(item.integrity_findings),
+            json.dumps(item.locations), item.country, item.workplace_type, item.salary,
+            item.language,
+            json.dumps(item.listing_identity.model_dump()) if item.listing_identity else None,
+            item.requisition_id, json.dumps(item.source_metadata)))
         if cur.rowcount == 0 or cur.lastrowid is None:
             return None
         return int(cur.lastrowid)
@@ -78,11 +103,12 @@ def list_opportunities(limit: int = 200) -> list[dict]:
         rows = conn.execute("SELECT * FROM opportunities ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
     results = []
     for row in rows:
-        obj = dict(row); obj["skills"] = json.loads(obj["skills"])
-        try:
-            obj["integrity_findings"] = json.loads(obj.get("integrity_findings") or "[]")
-        except (TypeError, json.JSONDecodeError):
-            obj["integrity_findings"] = []
+        obj = dict(row)
+        obj["skills"] = _json_load(obj.get("skills"), [])
+        obj["integrity_findings"] = _json_load(obj.get("integrity_findings"), [])
+        obj["locations"] = _json_load(obj.get("locations"), [])
+        obj["listing_identity"] = _json_load(obj.get("listing_identity"), None)
+        obj["source_metadata"] = _json_load(obj.get("source_metadata"), {})
         results.append(obj)
     return results
 

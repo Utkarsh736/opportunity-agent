@@ -38,26 +38,49 @@ class ResumeProfile(BaseModel):
         return _validate_string_list(value)
 
 
+class ListingIdentity(BaseModel):
+    """Stable identity of a posting within an ATS board."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ats_provider: str = Field(min_length=1, max_length=64)
+    board_slug: str = Field(min_length=1, max_length=64)
+    posting_id: str = Field(min_length=1, max_length=200)
+
+
 class OpportunityIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(max_length=1000)
     company: str = Field(default="Unknown", max_length=300)
-    description: str = Field(default="", max_length=200_000)
+    description: str = Field(default="")
     url: HttpUrl | str
     source: str = Field(default="manual", max_length=200)
     opportunity_type: str = Field(default="job", max_length=50)
     location: str = Field(default="Unspecified", max_length=300)
+    locations: list[str] = Field(default_factory=list, max_length=100)
+    country: str | None = Field(default=None, max_length=100)
     employment_type: str = Field(default="Unspecified", max_length=100)
+    workplace_type: str | None = Field(default=None, max_length=64)
+    salary: str | None = Field(default=None, max_length=500)
+    language: str | None = Field(default=None, max_length=32)
     posted_at: datetime | None = None
     skills: list[str] = Field(default_factory=list, max_length=100)
-    raw_description: str = Field(default="", max_length=200_000)
+    listing_identity: ListingIdentity | None = None
+    requisition_id: str | None = Field(default=None, max_length=200)
+    source_metadata: dict[str, Any] = Field(default_factory=dict)
+    raw_description: str = Field(default="")
     integrity_findings: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
 
     @field_validator("skills")
     @classmethod
     def _validate_skills(cls, value: list[str]) -> list[str]:
         return _validate_string_list(value)
+
+    @field_validator("locations")
+    @classmethod
+    def _validate_locations(cls, value: list[str]) -> list[str]:
+        return _validate_string_list(value, max_len=300)
 
     @field_validator("url")
     @classmethod

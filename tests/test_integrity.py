@@ -53,6 +53,21 @@ def test_hidden_html_and_embedded_markup_are_stripped():
     assert result.raw_text == raw
 
 
+def test_fake_closing_tags_inside_hidden_elements_do_not_leak_content():
+    raw = (
+        "<div><p>Visible</p>"
+        "<script>var x = '</div>'; alert('leak')</script>"
+        "<div hidden><div>nested hidden</div>still hidden</div>"
+        "<p>Also visible</p></div>"
+    )
+    result = clean_posting_text(raw)
+    assert "Visible" in result.clean_text
+    assert "Also visible" in result.clean_text
+    assert "leak" not in result.clean_text
+    assert "nested hidden" not in result.clean_text
+    assert "still hidden" not in result.clean_text
+
+
 def test_html_entities_and_plain_less_than_preserved():
     result = clean_posting_text("<p>R&amp;D with C++</p>")
     assert "R&D with C++" in result.clean_text

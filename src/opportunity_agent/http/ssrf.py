@@ -233,7 +233,7 @@ def resolve_and_validate(host: str, port: int = 443, *, family: int = 0) -> list
         infos = socket.getaddrinfo(hostname, port, family=family, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise NetworkError("DNS resolution failed") from exc
-    return validate_address_list([info[4][0] for info in infos])
+    return validate_address_list([str(info[4][0]) for info in infos])
 
 
 async def resolve_public_addresses(

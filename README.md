@@ -6,12 +6,15 @@ A modular starter for discovering job and freelance opportunities, matching them
 
 - FastAPI service and Streamlit UI
 - Public ATS ingestion adapters for Greenhouse and Lever, plus manual freelance/job entry
+- SSRF-safe outbound HTTP client (HTTPS-only, public-IP validation, pinned DNS connect, redirect revalidation, body caps, bounded retries)
+- Posting integrity guard (hidden HTML and invisible Unicode stripping, prompt-injection flags, raw + cleaned provenance, untrusted-input envelope)
+- Outbound LLM privacy guard and strict-schema explanation gateway (no profile sent by default)
+- Hardened API (consistent error envelope, request size limits, strict models, optional API token, locked CORS, lifespan startup, validated `.env`)
 - SQLite persistence with deduplication
 - Deterministic TF-IDF + skill/role ranking baseline (no hosted embedding dependency)
-- Guardrails for URL scheme, optional domain allowlist, input bounds, and prompt-injection-like listing text
 - Prometheus metrics, event logs, evaluation table
-- Golden-set evaluation, pytest tests, optional Ragas integration point, Locust smoke load test
-- Docker/Compose and GitHub Actions CI
+- Golden-set evaluation, pytest + security tests, optional Ragas integration point, Locust smoke load test
+- Docker/Compose and GitHub Actions CI with ruff, mypy, and coverage gate
 
 ## Run locally (free)
 
@@ -22,6 +25,8 @@ uv sync --extra test
 cp .env.example .env
 uv run uvicorn opportunity_agent.api.main:app --reload
 ```
+
+The API binds to `127.0.0.1` by default. Keep it local or place it behind an authenticated reverse proxy; set `API_TOKEN` to require an `X-API-Token` header (or `Authorization: Bearer ...`) for all routes except `/health`. Leave `ALLOWED_ORIGINS` empty to disable CORS; if a browser UI is hosted elsewhere, list explicit origins (wildcards are rejected).
 
 In a second terminal:
 
@@ -42,6 +47,8 @@ docker compose up --build
 
 Configure `LLM_PROVIDER`, `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` in `.env` for an OpenAI-compatible endpoint (for example, a currently available Groq/OpenRouter/Hugging Face endpoint). Gemini may require its provider-specific endpoint/payload and is not assumed compatible by default. Free quotas and model availability change; verify provider terms. The core pipeline does not require a hosted model and must keep working when the provider is unavailable.
 
+By default the LLM gateway sends only listing fields cleaned by the integrity guard plus the deterministic match result; the resume/profile is excluded unless `LLM_SEND_PROFILE=true` is explicitly set. Before sending, the full serialized payload is inspected by the privacy guard (fail-closed) for configured `PRIVACY_PROTECTED_VALUES`, and optionally email, phone, and profile-URL patterns. Protected values and matches are never echoed in errors. Model requests disallow tools, bound description size, tokens, and top-N explanations, and require strict `{"explanation": ...}` JSON output validation.
+
 ## Add a public ATS board
 
 Use the UI or call the API:
@@ -58,16 +65,17 @@ Lever example: `{"provider":"lever","company":"Example Co","board_or_slug":"exam
 
 ```bash
 uv run ruff check src tests evals
-uv run pytest --cov=opportunity_agent
+uv run mypy
+uv run pytest --cov=opportunity_agent --cov-fail-under=80
 uv run python evals/run_eval.py
 uv run locust -f load/locustfile.py --host http://localhost:8000
 ```
 
-See [evaluation plan](docs/EVALUATION.md) and [operations checklist](docs/OPERATIONS.md).
+See [security baseline](docs/SECURITY.md), [evaluation plan](docs/EVALUATION.md), and [operations checklist](docs/OPERATIONS.md).
 
 ## Important limitations
 
-This is a runnable MVP scaffold, not yet a production-secure multi-user service. It currently uses SQLite and lexical TF-IDF retrieval rather than a vector database; RAGAS is documented as a next step once grounded generation and reviewed labels exist. No platform scraping, automatic applications, or unsupported salary/legitimacy claims are made. Ranking is a prioritization aid, not a hiring decision.
+This is a runnable MVP scaffold, not yet a production-ready multi-user service. Phase 0 security foundations are in place (see [docs/SECURITY.md](docs/SECURITY.md)), but it still uses SQLite and lexical TF-IDF retrieval rather than a vector database, and has no multi-user auth or rate limiting beyond the optional shared API token. RAGAS is documented as a next step once grounded generation and reviewed labels exist. No platform scraping, automatic applications, or unsupported salary/legitimacy claims are made. Ranking is a prioritization aid, not a hiring decision.
 
 ## One-shot agentic workflow
 

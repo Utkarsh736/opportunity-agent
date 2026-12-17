@@ -332,7 +332,7 @@ def create_app() -> FastAPI:
     @application.post("/workflow/run")
     async def run_workflow(req: WorkflowRequest) -> dict[str, Any]:
         """Orchestrate discovery -> guardrails/dedup -> match/rank -> optional explanations."""
-        source_results = []
+        source_results: list[dict[str, Any]] = []
         for source in req.sources:
             try:
                 if source.provider == "greenhouse":

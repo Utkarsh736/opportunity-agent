@@ -68,7 +68,7 @@ def upsert_opportunity(item: OpportunityIn) -> int | None:
             item.opportunity_type, item.location, item.employment_type,
             item.posted_at.isoformat() if item.posted_at else None, json.dumps(item.skills),
             item.raw_description or item.description, json.dumps(item.integrity_findings)))
-        if cur.rowcount == 0:
+        if cur.rowcount == 0 or cur.lastrowid is None:
             return None
         return int(cur.lastrowid)
 

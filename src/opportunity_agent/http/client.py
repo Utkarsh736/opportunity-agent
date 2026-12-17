@@ -447,7 +447,8 @@ class SafeHTTPClient:
         headers: dict[str, str] | None = None,
         content: bytes | str | None = None,
     ) -> SafeResponse:
-        return await self._run("POST", url, headers=headers, content=content)
+        body = content.encode("utf-8") if isinstance(content, str) else content
+        return await self._run("POST", url, headers=headers, content=body)
 
     async def get_json(self, url: str, *, headers: dict[str, str] | None = None) -> Any:
         response = await self.get(url, headers=headers)

@@ -20,7 +20,8 @@ def validate_opportunity(item: OpportunityIn) -> OpportunityIn:
     if parsed.scheme != "https" or not parsed.netloc:
         raise GuardrailError("Only HTTPS opportunity URLs are accepted")
     allowed = [d.strip().lower() for d in settings.allowed_source_domains.split(",") if d.strip()]
-    if allowed and not any(parsed.hostname == d or parsed.hostname.endswith("." + d) for d in allowed):
+    hostname = (parsed.hostname or "").lower()
+    if allowed and not any(hostname == d or hostname.endswith("." + d) for d in allowed):
         raise GuardrailError("URL domain is not on ALLOWED_SOURCE_DOMAINS")
     return item
 

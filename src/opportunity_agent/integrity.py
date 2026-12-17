@@ -206,8 +206,15 @@ class _HTMLTextExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
-        self._skip_stack: list[tuple[str, int]] = []
+        # Open element names inside the currently suppressed subtree. Matching
+        # names (instead of a blind depth counter) prevents fake closing tags
+        # inside script/style text from exposing hidden content.
+        self._open_skip_tags: list[str] = []
         self._counts: dict[tuple[str, str], int] = {}
+
+    @property
+    def _skipping(self) -> bool:
+        return bool(self._open_skip_tags)
 
     def _count(self, code: str, reason: str) -> None:
         self._counts[(code, reason)] = self._counts.get((code, reason), 0) + 1
@@ -235,10 +242,9 @@ class _HTMLTextExtractor(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
-        if self._skip_stack:
+        if self._open_skip_tags:
             if tag not in _VOID_TAGS:
-                active_tag, depth = self._skip_stack[-1]
-                self._skip_stack[-1] = (active_tag, depth + 1)
+                self._open_skip_tags.append(tag)
             return
         attr_map = {name.lower(): value for name, value in attrs}
         reason: str | None = None
@@ -265,7 +271,7 @@ class _HTMLTextExtractor(HTMLParser):
         if reason is not None:
             self._count(code, reason)
             if tag not in _VOID_TAGS:
-                self._skip_stack.append((tag, 1))
+                self._open_skip_tags.append(tag)
             return
 
         if tag == "br" or tag in _BLOCK_TAGS:
@@ -277,7 +283,7 @@ class _HTMLTextExtractor(HTMLParser):
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         tag = tag.lower()
-        if self._skip_stack:
+        if self._open_skip_tags:
             return
         attr_map = {name.lower(): value for name, value in attrs}
         hidden = (
@@ -301,25 +307,22 @@ class _HTMLTextExtractor(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         tag = tag.lower()
-        if self._skip_stack:
-            if tag in _VOID_TAGS:
+        if self._open_skip_tags:
+            if tag in _VOID_TAGS or tag not in self._open_skip_tags:
                 return
-            active_tag, depth = self._skip_stack[-1]
-            if depth <= 1:
-                self._skip_stack.pop()
-            else:
-                self._skip_stack[-1] = (active_tag, depth - 1)
+            index = len(self._open_skip_tags) - 1 - self._open_skip_tags[::-1].index(tag)
+            del self._open_skip_tags[index:]
             return
         if tag in _BLOCK_TAGS:
             self.parts.append("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._skip_stack:
+        if self._open_skip_tags:
             return
         self.parts.append(data)
 
     def handle_comment(self, data: str) -> None:
-        if self._skip_stack:
+        if self._open_skip_tags:
             return
         self._count("html_comment_removed", "comment")
 
@@ -413,13 +416,13 @@ def strip_invisible_unicode(text: str) -> tuple[str, list[IntegrityFinding]]:
         "invisible_unicode": "medium",
         "control_character": "medium",
     }
-    for code, count in counts.items():
+    for finding_code, count in counts.items():
         if count:
             findings.append(
                 IntegrityFinding(
-                    code=code,
-                    message=messages[code],
-                    severity=severities[code],
+                    code=finding_code,
+                    message=messages[finding_code],
+                    severity=severities[finding_code],
                     detail={"count": count},
                 )
             )
@@ -677,7 +680,14 @@ def _neutralize_markers(text: str) -> tuple[str, bool]:
         replaced = True
         return "[neutralized-marker]"
 
-    return _FORGED_MARKER_RE.sub(_replace, text), replaced
+    cleaned = _FORGED_MARKER_RE.sub(_replace, text)
+    if "<<<" in cleaned or ">>>" in cleaned:
+        replaced = True
+        cleaned = cleaned.replace("<<<", "[neutralized-marker]").replace(">>>", "[neutralized-marker]")
+    if "<|" in cleaned or "|>" in cleaned:
+        replaced = True
+        cleaned = cleaned.replace("<|", "[neutralized-marker]").replace("|>", "[neutralized-marker]")
+    return cleaned, replaced
 
 
 def build_untrusted_envelope(

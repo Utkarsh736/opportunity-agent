@@ -13,9 +13,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: uv sync --extra test
+      - run: uv lock --check
+      - run: uv sync --frozen --extra test
       - run: uv run ruff check src tests evals
-      - run: uv run pytest --cov=opportunity_agent --cov-report=term-missing
+      - run: uv run mypy
+      - run: uv run pytest --cov=opportunity_agent --cov-report=term-missing --cov-fail-under=80
       - run: uv run python evals/run_eval.py
   docker:
     runs-on: ubuntu-latest

@@ -1,4 +1,5 @@
 import os
+from typing import Any
 
 import requests
 import streamlit as st
@@ -15,7 +16,7 @@ with st.sidebar:
     roles_raw = st.text_input("Preferred roles", "AI/ML Engineer, Data Scientist, Applied Scientist")
     locations_raw = st.text_input("Locations", "India, Remote")
     min_score = st.slider("Minimum match score", 0.0, 1.0, 0.25, 0.05)
-profile = {"headline": headline, "skills": [x.strip() for x in skills_raw.split(",") if x.strip()],
+profile: dict[str, Any] = {"headline": headline, "skills": [x.strip() for x in skills_raw.split(",") if x.strip()],
            "experience": experience, "preferred_roles": [x.strip() for x in roles_raw.split(",") if x.strip()],
            "location_preferences": [x.strip() for x in locations_raw.split(",") if x.strip()], "minimum_match_score": min_score}
 left, right = st.columns(2)
@@ -30,7 +31,7 @@ with left:
         description = st.text_area("Description", height=180)
         submitted = st.form_submit_button("Save opportunity")
         if submitted:
-            payload = {"title": title, "company": company or "Unknown", "url": url, "description": description,
+            payload: dict[str, Any] = {"title": title, "company": company or "Unknown", "url": url, "description": description,
                        "opportunity_type": kind, "location": location, "source": "manual", "skills": []}
             try:
                 r = requests.post(f"{API_URL}/opportunities", json=payload, timeout=15)
@@ -46,7 +47,8 @@ with right:
         ingest_submit = st.form_submit_button("Fetch public listings")
         if ingest_submit:
             try:
-                r = requests.post(f"{API_URL}/ingest", json={"provider": provider, "company": company_name, "board_or_slug": slug}, timeout=60)
+                ingest_payload: dict[str, Any] = {"provider": provider, "company": company_name, "board_or_slug": slug}
+                r = requests.post(f"{API_URL}/ingest", json=ingest_payload, timeout=60)
                 if r.ok: st.success(r.json())
                 else: st.error(r.text)
             except requests.RequestException as e: st.error(str(e))

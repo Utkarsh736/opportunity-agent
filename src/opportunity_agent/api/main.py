@@ -1,12 +1,25 @@
-import time
+from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, Field
+import json
+import secrets
+import time
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .. import db
 from ..agents.llm import explain_match
 from ..config import settings
 from ..guardrails import GuardrailError, sanitize_opportunity
+from ..http.errors import SafeHTTPError
 from ..http.providers import ProviderInputError
 from ..ingestion.greenhouse import fetch_greenhouse
 from ..ingestion.lever import fetch_lever
@@ -20,142 +33,356 @@ from ..observability.metrics import (
     metrics_response,
 )
 
-app = FastAPI(title="Opportunity Agent API", version="0.1.0", description="Discover and rank job/freelance opportunities.")
+PUBLIC_PATHS = {"/health"}
+_STATUS_CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "validation_error",
+    429: "rate_limited",
+    500: "internal_error",
+    502: "bad_gateway",
+    503: "service_unavailable",
+}
 
-@app.on_event("startup")
-def startup() -> None:
+
+def error_envelope(
+    code: str,
+    message: str,
+    details: Any = None,
+) -> dict[str, Any]:
+    return {"error": {"code": code, "message": message, "details": details}}
+
+
+def _error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    details: Any = None,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content=error_envelope(code, message, details),
+        headers=headers,
+    )
+
+
+class RequestSizeLimitMiddleware:
+    """Reject oversized requests before the application reads the body."""
+
+    def __init__(self, app: ASGIApp, get_limit: Callable[[], int]) -> None:
+        self.app = app
+        self._get_limit = get_limit
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        limit = self._get_limit()
+        headers = {key.lower(): value for key, value in scope.get("headers", [])}
+        content_length = headers.get(b"content-length")
+        if content_length is not None:
+            try:
+                if int(content_length) > limit:
+                    await self._send_too_large(send)
+                    return
+            except ValueError:
+                await self._send_error(send, 400, "bad_request", "Invalid Content-Length header")
+                return
+        if scope.get("method") not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                break
+            chunk = message.get("body", b"")
+            total += len(chunk)
+            if total > limit:
+                await self._send_too_large(send)
+                return
+            chunks.append(chunk)
+            if not message.get("more_body", False):
+                break
+        body = b"".join(chunks)
+        delivered = False
+
+        async def replay_receive() -> Message:
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return {"type": "http.disconnect"}
+
+        await self.app(scope, replay_receive, send)
+
+    async def _send_too_large(self, send: Send) -> None:
+        await self._send_error(send, 413, "payload_too_large", "Request body exceeds size limit")
+
+    async def _send_error(self, send: Send, status: int, code: str, message: str) -> None:
+        payload = json.dumps(error_envelope(code, message)).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(payload)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": payload})
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
     db.init_db()
+    yield
 
-@app.middleware("http")
-async def metrics_middleware(request: Request, call_next):
-    response = await call_next(request)
-    REQUESTS.labels(request.method, request.url.path, str(response.status_code)).inc()
-    return response
-
-@app.get("/health")
-def health():
-    return {"status": "ok", "provider": settings.llm_provider, "llm_enabled": bool(settings.llm_api_key and settings.llm_model)}
-
-@app.get("/metrics")
-def metrics():
-    return metrics_response()
-
-@app.post("/opportunities", response_model=dict)
-def add_opportunity(item: OpportunityIn):
-    try:
-        item = sanitize_opportunity(item)
-    except GuardrailError as exc:
-        GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
-        raise HTTPException(422, str(exc)) from exc
-    item_id = db.upsert_opportunity(item)
-    if item_id is None:
-        return {"status": "duplicate", "url": str(item.url)}
-    INGESTED.labels(item.source).inc()
-    db.log_event("opportunity_ingested", {"id": item_id, "source": item.source})
-    return {"status": "created", "id": item_id}
-
-@app.get("/opportunities")
-def get_opportunities(limit: int = 100, opportunity_type: str | None = None):
-    rows = db.list_opportunities(max(1, min(limit, 500)))
-    if opportunity_type:
-        rows = [r for r in rows if r["opportunity_type"] == opportunity_type]
-    return rows
 
 class IngestRequest(BaseModel):
-    provider: str = Field(description="greenhouse or lever")
-    company: str
-    board_or_slug: str
+    model_config = ConfigDict(extra="forbid")
 
-@app.post("/ingest")
-async def ingest(req: IngestRequest):
-    try:
-        if req.provider == "greenhouse":
-            items = await fetch_greenhouse(req.board_or_slug, req.company)
-        elif req.provider == "lever":
-            items = await fetch_lever(req.board_or_slug, req.company)
-        else:
-            raise HTTPException(422, "provider must be greenhouse or lever")
-    except HTTPException:
-        raise
-    except ProviderInputError as exc:
-        raise HTTPException(422, str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(502, f"Source fetch failed: {type(exc).__name__}") from exc
-    created = 0
-    for item in items:
-        try:
-            item = sanitize_opportunity(item)
-            if db.upsert_opportunity(item) is not None:
-                created += 1
-                INGESTED.labels(item.source).inc()
-        except GuardrailError as exc:
-            GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
-    db.log_event("ingestion_completed", {"provider": req.provider, "fetched": len(items), "created": created})
-    return {"fetched": len(items), "created": created}
-
-@app.post("/rank")
-def rank_opportunities(profile: ResumeProfile, limit: int = 100):
-    started = time.perf_counter()
-    results = []
-    for row in db.list_opportunities(max(1, min(limit, 500))):
-        if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
-            continue
-        opportunity = Opportunity(**row)
-        result = rank(profile, opportunity)
-        results.append(RankedOpportunity(opportunity=opportunity, match=result).model_dump(mode="json"))
-    results.sort(key=lambda x: x["match"]["score"], reverse=True)
-    RANK_LATENCY.observe(time.perf_counter() - started)
-    db.log_event("ranking_completed", {"count": len(results), "profile_skills": len(profile.skills)})
-    return results
+    provider: Literal["greenhouse", "lever"] = Field(description="greenhouse or lever")
+    company: str = Field(max_length=300)
+    board_or_slug: str = Field(min_length=1, max_length=64)
 
 
 class WorkflowSource(BaseModel):
-    provider: str
-    company: str
-    board_or_slug: str
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal["greenhouse", "lever"]
+    company: str = Field(max_length=300)
+    board_or_slug: str = Field(min_length=1, max_length=64)
+
 
 class WorkflowRequest(BaseModel):
-    profile: ResumeProfile
-    sources: list[WorkflowSource] = []
-    limit: int = 100
-    explain_top_n: int = 5
+    model_config = ConfigDict(extra="forbid")
 
-@app.post("/workflow/run")
-async def run_workflow(req: WorkflowRequest):
-    """Orchestrate discovery -> guardrails/dedup -> match/rank -> optional explanations."""
-    source_results = []
-    for source in req.sources[:20]:
+    profile: ResumeProfile
+    sources: list[WorkflowSource] = Field(default_factory=list, max_length=20)
+    limit: int = Field(default=100, ge=1, le=500)
+    explain_top_n: int = Field(default=5, ge=0, le=10)
+
+
+def create_app() -> FastAPI:
+    application = FastAPI(
+        title="Opportunity Agent API",
+        version="0.1.0",
+        description="Discover and rank job/freelance opportunities.",
+        lifespan=lifespan,
+    )
+    application.add_middleware(
+        RequestSizeLimitMiddleware,
+        get_limit=lambda: settings.max_request_bytes,
+    )
+    origins = settings.origin_list()
+    if origins:
+        application.add_middleware(
+            CORSMiddleware,
+            allow_origins=origins,
+            allow_credentials=False,
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization", "Content-Type", "X-API-Token"],
+            max_age=600,
+        )
+
+    @application.middleware("http")
+    async def auth_middleware(request: Request, call_next):
+        if settings.api_token and request.method != "OPTIONS" and request.url.path not in PUBLIC_PATHS:
+            supplied = request.headers.get("x-api-token", "")
+            authorization = request.headers.get("authorization", "")
+            if not supplied and authorization.lower().startswith("bearer "):
+                supplied = authorization[7:].strip()
+            if not supplied or not secrets.compare_digest(
+                supplied.encode("utf-8"), settings.api_token.encode("utf-8")
+            ):
+                return _error_response(
+                    401,
+                    "unauthorized",
+                    "Missing or invalid API token",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        return await call_next(request)
+
+    @application.middleware("http")
+    async def metrics_middleware(request: Request, call_next):
+        response = await call_next(request)
+        REQUESTS.labels(request.method, request.url.path, str(response.status_code)).inc()
+        return response
+
+    @application.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+        code = _STATUS_CODES.get(exc.status_code, "http_error")
+        message = str(exc.detail) if exc.detail else "Request failed"
+        return _error_response(exc.status_code, code, message, headers=dict(exc.headers or {}))
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_exception_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+        details = [
+            {
+                "loc": list(error.get("loc", [])),
+                "type": error.get("type"),
+                "msg": error.get("msg"),
+            }
+            for error in exc.errors()
+        ]
+        return _error_response(422, "validation_error", "Request validation failed", details=details)
+
+    @application.exception_handler(Exception)
+    async def unhandled_exception_handler(_: Request, __: Exception) -> JSONResponse:
+        return _error_response(500, "internal_error", "Internal server error")
+
+    @application.get("/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "provider": settings.llm_provider,
+            "llm_enabled": bool(settings.llm_api_key and settings.llm_model),
+        }
+
+    @application.get("/metrics")
+    def metrics():
+        return metrics_response()
+
+    @application.post("/opportunities", response_model=dict)
+    def add_opportunity(item: OpportunityIn) -> dict[str, Any]:
         try:
-            if source.provider == "greenhouse":
-                fetched = await fetch_greenhouse(source.board_or_slug, source.company)
-            elif source.provider == "lever":
-                fetched = await fetch_lever(source.board_or_slug, source.company)
+            item = sanitize_opportunity(item)
+        except GuardrailError as exc:
+            GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
+            raise HTTPException(422, str(exc)) from exc
+        item_id = db.upsert_opportunity(item)
+        if item_id is None:
+            return {"status": "duplicate", "url": str(item.url)}
+        INGESTED.labels(item.source).inc()
+        db.log_event("opportunity_ingested", {"id": item_id, "source": item.source})
+        return {"status": "created", "id": item_id}
+
+    @application.get("/opportunities")
+    def get_opportunities(
+        limit: int = Query(default=100, ge=1, le=500),
+        opportunity_type: str | None = Query(default=None, max_length=50),
+    ) -> list[dict[str, Any]]:
+        rows = db.list_opportunities(limit)
+        if opportunity_type:
+            rows = [row for row in rows if row["opportunity_type"] == opportunity_type]
+        return rows
+
+    @application.post("/ingest")
+    async def ingest(req: IngestRequest) -> dict[str, Any]:
+        try:
+            if req.provider == "greenhouse":
+                items = await fetch_greenhouse(req.board_or_slug, req.company)
             else:
-                source_results.append({"provider": source.provider, "error": "unsupported provider"})
+                items = await fetch_lever(req.board_or_slug, req.company)
+        except ProviderInputError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except SafeHTTPError as exc:
+            raise HTTPException(502, f"Source fetch failed ({exc.code})") from exc
+        except Exception as exc:
+            raise HTTPException(502, "Source fetch failed") from exc
+        created = 0
+        for item in items:
+            try:
+                item = sanitize_opportunity(item)
+                if db.upsert_opportunity(item) is not None:
+                    created += 1
+                    INGESTED.labels(item.source).inc()
+            except GuardrailError as exc:
+                GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
+        db.log_event(
+            "ingestion_completed",
+            {"provider": req.provider, "fetched": len(items), "created": created},
+        )
+        return {"fetched": len(items), "created": created}
+
+    @application.post("/rank")
+    def rank_opportunities(
+        profile: ResumeProfile,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> list[dict[str, Any]]:
+        started = time.perf_counter()
+        results = []
+        for row in db.list_opportunities(limit):
+            if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
                 continue
-            created = 0
-            for item in fetched:
-                try:
-                    item = sanitize_opportunity(item)
-                    if db.upsert_opportunity(item) is not None:
-                        created += 1
-                        INGESTED.labels(item.source).inc()
-                except GuardrailError as exc:
-                    GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
-            source_results.append({"provider": source.provider, "fetched": len(fetched), "created": created})
-        except Exception as exc:  # noqa: BLE001 - isolate a single failing source
-            source_results.append({"provider": source.provider, "error": type(exc).__name__})
-    ranked = rank_opportunities(req.profile, req.limit)
-    explanations = 0
-    for row in ranked[:max(0, min(req.explain_top_n, settings.llm_max_explanations))]:
-        try:
-            explanation = await explain_match(req.profile.model_dump(), row["opportunity"], row["match"])
-            if explanation:
-                row["llm_explanation"] = explanation
-                explanations += 1
-        except Exception:  # noqa: BLE001 - explanations are optional and must not fail the run
-            row["llm_explanation"] = None
-    db.log_event("workflow_completed", {"sources": len(req.sources), "ranked": len(ranked), "explanations": explanations})
-    return {"workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],
-            "sources": source_results, "ranked_count": len(ranked), "llm_explanations": explanations,
-            "results": ranked}
+            opportunity = Opportunity(**row)
+            result = rank(profile, opportunity)
+            results.append(
+                RankedOpportunity(opportunity=opportunity, match=result).model_dump(mode="json")
+            )
+        results.sort(key=lambda x: x["match"]["score"], reverse=True)
+        RANK_LATENCY.observe(time.perf_counter() - started)
+        db.log_event(
+            "ranking_completed",
+            {"count": len(results), "profile_skills": len(profile.skills)},
+        )
+        return results
+
+    @application.post("/workflow/run")
+    async def run_workflow(req: WorkflowRequest) -> dict[str, Any]:
+        """Orchestrate discovery -> guardrails/dedup -> match/rank -> optional explanations."""
+        source_results = []
+        for source in req.sources:
+            try:
+                if source.provider == "greenhouse":
+                    fetched = await fetch_greenhouse(source.board_or_slug, source.company)
+                else:
+                    fetched = await fetch_lever(source.board_or_slug, source.company)
+                created = 0
+                for item in fetched:
+                    try:
+                        item = sanitize_opportunity(item)
+                        if db.upsert_opportunity(item) is not None:
+                            created += 1
+                            INGESTED.labels(item.source).inc()
+                    except GuardrailError as exc:
+                        GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
+                source_results.append(
+                    {"provider": source.provider, "fetched": len(fetched), "created": created}
+                )
+            except ProviderInputError:
+                source_results.append({"provider": source.provider, "error": "invalid_provider_input"})
+            except SafeHTTPError as exc:
+                source_results.append({"provider": source.provider, "error": exc.code})
+            except Exception as exc:  # noqa: BLE001 - isolate a single failing source
+                source_results.append({"provider": source.provider, "error": type(exc).__name__})
+        ranked = rank_opportunities(req.profile, req.limit)
+        explanations = 0
+        max_explanations = max(0, min(req.explain_top_n, settings.llm_max_explanations))
+        for row in ranked[:max_explanations]:
+            try:
+                explanation = await explain_match(
+                    req.profile.model_dump(), row["opportunity"], row["match"]
+                )
+                if explanation:
+                    row["llm_explanation"] = explanation
+                    explanations += 1
+            except Exception:  # noqa: BLE001 - explanations are optional and must not fail the run
+                row["llm_explanation"] = None
+        db.log_event(
+            "workflow_completed",
+            {"sources": len(req.sources), "ranked": len(ranked), "explanations": explanations},
+        )
+        return {
+            "workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],
+            "sources": source_results,
+            "ranked_count": len(ranked),
+            "llm_explanations": explanations,
+            "results": ranked,
+        }
+
+    return application
+
+
+app = create_app()

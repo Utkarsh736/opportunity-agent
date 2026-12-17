@@ -32,7 +32,7 @@ def sanitize_untrusted_text(text: str) -> str:
 
 def sanitize_opportunity(item: OpportunityIn) -> OpportunityIn:
     """Validate a listing and store raw + cleaned text + integrity findings separately."""
-    raw_description = item.raw_description or item.description
+    raw_description = item.description
     item = validate_opportunity(item)
     result = clean_posting_text(raw_description)
     item.raw_description = raw_description

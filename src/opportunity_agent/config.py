@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     llm_model: str = ""
     request_timeout_seconds: int = 20
     max_description_chars: int = 12_000
+    max_response_bytes: int = 2_000_000
+    http_max_retries: int = 2
     min_match_score: float = 0.25
     allowed_source_domains: str = ""
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

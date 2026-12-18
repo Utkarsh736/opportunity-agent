@@ -396,7 +396,9 @@ def test_api_ingest_uses_registry_persists_normalized_fields_and_detects_url(tmp
             json={"provider": "fake", "company": "Acme", "board_or_slug": "acme"},
         )
         assert response.status_code == 200
-        assert response.json() == {"provider": "fake", "fetched": 1, "created": 1}
+        assert response.json() == {
+            "provider": "fake", "fetched": 1, "created": 1, "updated": 0, "closed": 0,
+        }
 
         detected = client.post(
             "/ingest",

@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -55,7 +55,9 @@ def init_db() -> None:
           raw_description TEXT NOT NULL DEFAULT '', integrity_findings TEXT NOT NULL DEFAULT '[]',
           locations TEXT NOT NULL DEFAULT '[]', country TEXT, workplace_type TEXT, salary TEXT,
           language TEXT, listing_identity TEXT, requisition_id TEXT,
-          source_metadata TEXT NOT NULL DEFAULT '{}'
+          source_metadata TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'active', updated_at TEXT, last_seen_at TEXT,
+          closed_at TEXT
         );
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY, event_type TEXT NOT NULL, event_data TEXT NOT NULL,
@@ -76,41 +78,153 @@ def init_db() -> None:
         _ensure_column(conn, "opportunities", "listing_identity", "TEXT")
         _ensure_column(conn, "opportunities", "requisition_id", "TEXT")
         _ensure_column(conn, "opportunities", "source_metadata", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "opportunities", "status", "TEXT NOT NULL DEFAULT 'active'")
+        _ensure_column(conn, "opportunities", "updated_at", "TEXT")
+        _ensure_column(conn, "opportunities", "last_seen_at", "TEXT")
+        _ensure_column(conn, "opportunities", "closed_at", "TEXT")
+
+
+# Columns an update may overwrite when a known URL is fetched again.
+_MUTABLE_COLUMNS = (
+    "title", "company", "description", "source", "opportunity_type", "location",
+    "employment_type", "posted_at", "skills", "raw_description", "integrity_findings",
+    "locations", "country", "workplace_type", "salary", "language",
+    "listing_identity", "requisition_id", "source_metadata",
+)
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict:
+    obj = dict(row)
+    obj["skills"] = _json_load(obj.get("skills"), [])
+    obj["integrity_findings"] = _json_load(obj.get("integrity_findings"), [])
+    obj["locations"] = _json_load(obj.get("locations"), [])
+    obj["listing_identity"] = _json_load(obj.get("listing_identity"), None)
+    obj["source_metadata"] = _json_load(obj.get("source_metadata"), {})
+    obj.setdefault("status", "active")
+    return obj
+
+
+def _mutable_values(item: OpportunityIn) -> dict[str, object]:
+    return {
+        "title": item.title,
+        "company": item.company,
+        "description": item.description,
+        "source": item.source,
+        "opportunity_type": item.opportunity_type,
+        "location": item.location,
+        "employment_type": item.employment_type,
+        "posted_at": item.posted_at.isoformat() if item.posted_at else None,
+        "skills": json.dumps(item.skills),
+        "raw_description": item.raw_description or item.description,
+        "integrity_findings": json.dumps(item.integrity_findings),
+        "locations": json.dumps(item.locations),
+        "country": item.country,
+        "workplace_type": item.workplace_type,
+        "salary": item.salary,
+        "language": item.language,
+        "listing_identity": (
+            json.dumps(item.listing_identity.model_dump()) if item.listing_identity else None
+        ),
+        "requisition_id": item.requisition_id,
+        "source_metadata": json.dumps(item.source_metadata),
+    }
+
+
+def upsert_opportunity_detailed(item: OpportunityIn) -> tuple[int, str]:
+    """Insert a new listing or update the stored one for a known URL.
+
+    Returns ``(id, outcome)`` where outcome is ``created``, ``updated``
+    (mutable fields changed, or a closed listing was seen again), or
+    ``unchanged``. Every sighting refreshes ``last_seen_at`` and reactivates
+    a closed/expired listing.
+    """
+    values = _mutable_values(item)
+    url = str(item.url)
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT * FROM opportunities WHERE url = ?", (url,)
+        ).fetchone()
+        if existing is None:
+            cur = conn.execute(
+                f"INSERT INTO opportunities ({','.join(_MUTABLE_COLUMNS)},url,last_seen_at,updated_at) "
+                f"VALUES ({','.join('?' for _ in _MUTABLE_COLUMNS)},?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                (*(values[c] for c in _MUTABLE_COLUMNS), url),
+            )
+            assert cur.lastrowid is not None
+            return int(cur.lastrowid), "created"
+        existing_dict = dict(existing)
+        changed = any(
+            (existing_dict.get(col) or "") != (values[col] or "") for col in _MUTABLE_COLUMNS
+        )
+        reopened = existing_dict.get("status") != "active"
+        assignments = ",".join(f"{col} = ?" for col in _MUTABLE_COLUMNS)
+        conn.execute(
+            f"UPDATE opportunities SET {assignments}, status = 'active', closed_at = NULL, "
+            "last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (*(values[c] for c in _MUTABLE_COLUMNS), int(existing_dict["id"])),
+        )
+        return int(existing_dict["id"]), "updated" if (changed or reopened) else "unchanged"
 
 
 def upsert_opportunity(item: OpportunityIn) -> int | None:
+    """Backward-compatible wrapper returning the listing id."""
+    opportunity_id, _outcome = upsert_opportunity_detailed(item)
+    return opportunity_id
+
+
+def list_opportunities(limit: int = 200, status: str | None = None) -> list[dict]:
     with connect() as conn:
-        cur = conn.execute("""INSERT OR IGNORE INTO opportunities
-        (title,company,description,url,source,opportunity_type,location,employment_type,posted_at,skills,
-         raw_description,integrity_findings,locations,country,workplace_type,salary,language,
-         listing_identity,requisition_id,source_metadata)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
-            item.title, item.company, item.description, str(item.url), item.source,
-            item.opportunity_type, item.location, item.employment_type,
-            item.posted_at.isoformat() if item.posted_at else None, json.dumps(item.skills),
-            item.raw_description or item.description, json.dumps(item.integrity_findings),
-            json.dumps(item.locations), item.country, item.workplace_type, item.salary,
-            item.language,
-            json.dumps(item.listing_identity.model_dump()) if item.listing_identity else None,
-            item.requisition_id, json.dumps(item.source_metadata)))
-        if cur.rowcount == 0 or cur.lastrowid is None:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM opportunities WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+                (status, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM opportunities ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+    return [_row_to_dict(row) for row in rows]
+
+
+def get_opportunity(opportunity_id: int) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM opportunities WHERE id = ?", (opportunity_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def set_opportunity_status(opportunity_id: int, status: str) -> dict | None:
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE opportunities SET status = ?, "
+            "closed_at = CASE WHEN ? = 'active' THEN NULL ELSE CURRENT_TIMESTAMP END, "
+            "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            (status, status, opportunity_id),
+        )
+        if cur.rowcount == 0:
             return None
-        return int(cur.lastrowid)
+        row = conn.execute(
+            "SELECT * FROM opportunities WHERE id = ?", (opportunity_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row is not None else None
 
 
-def list_opportunities(limit: int = 200) -> list[dict]:
+def mark_missing_closed(source: str, seen_urls: Iterable[str]) -> int:
+    """Close active listings from ``source`` that a fresh fetch no longer lists."""
+    seen = {str(url) for url in seen_urls} if seen_urls else set()
     with connect() as conn:
-        rows = conn.execute("SELECT * FROM opportunities ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
-    results = []
-    for row in rows:
-        obj = dict(row)
-        obj["skills"] = _json_load(obj.get("skills"), [])
-        obj["integrity_findings"] = _json_load(obj.get("integrity_findings"), [])
-        obj["locations"] = _json_load(obj.get("locations"), [])
-        obj["listing_identity"] = _json_load(obj.get("listing_identity"), None)
-        obj["source_metadata"] = _json_load(obj.get("source_metadata"), {})
-        results.append(obj)
-    return results
+        rows = conn.execute(
+            "SELECT id, url FROM opportunities WHERE source = ? AND status = 'active'", (source,)
+        ).fetchall()
+        missing_ids = [int(r["id"]) for r in rows if r["url"] not in seen]
+        for oid in missing_ids:
+            conn.execute(
+                "UPDATE opportunities SET status = 'closed', closed_at = CURRENT_TIMESTAMP, "
+                "updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (oid,),
+            )
+    return len(missing_ids)
 
 
 def log_event(event_type: str, event_data: dict) -> None:

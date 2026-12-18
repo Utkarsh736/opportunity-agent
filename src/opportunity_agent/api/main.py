@@ -5,7 +5,7 @@ import secrets
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -175,6 +175,35 @@ class WorkflowRequest(BaseModel):
     explain_top_n: int = Field(default=5, ge=0, le=10)
 
 
+OpportunityStatus = Literal["active", "closed", "expired"]
+
+
+class OpportunityStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: OpportunityStatus
+
+
+def _persist_items(items: list[Any], close_source: str | None) -> dict[str, int]:
+    """Sanitize + upsert fetched items, then close listings gone from the board."""
+    created = updated = 0
+    seen_urls: list[str] = []
+    for item in items:
+        seen_urls.append(str(item.url))
+        try:
+            clean = sanitize_opportunity(item)
+            _oid, outcome = db.upsert_opportunity_detailed(clean)
+            if outcome == "created":
+                created += 1
+                INGESTED.labels(clean.source).inc()
+            elif outcome == "updated":
+                updated += 1
+        except GuardrailError as exc:
+            GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
+    closed = db.mark_missing_closed(close_source, seen_urls) if close_source else 0
+    return {"created": created, "updated": updated, "closed": closed}
+
+
 def create_app() -> FastAPI:
     application = FastAPI(
         title="Opportunity Agent API",
@@ -262,22 +291,36 @@ def create_app() -> FastAPI:
         except GuardrailError as exc:
             GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
             raise HTTPException(422, str(exc)) from exc
-        item_id = db.upsert_opportunity(item)
-        if item_id is None:
-            return {"status": "duplicate", "url": str(item.url)}
-        INGESTED.labels(item.source).inc()
-        db.log_event("opportunity_ingested", {"id": item_id, "source": item.source})
-        return {"status": "created", "id": item_id}
+        item_id, outcome = db.upsert_opportunity_detailed(item)
+        if outcome == "created":
+            INGESTED.labels(item.source).inc()
+        db.log_event(
+            "opportunity_ingested" if outcome == "created" else "opportunity_updated",
+            {"id": item_id, "source": item.source, "outcome": outcome},
+        )
+        status = "created" if outcome == "created" else "updated" if outcome == "updated" else "duplicate"
+        return {"status": status, "id": item_id, "url": str(item.url)}
 
     @application.get("/opportunities")
     def get_opportunities(
         limit: int = Query(default=100, ge=1, le=500),
         opportunity_type: str | None = Query(default=None, max_length=50),
+        status: OpportunityStatus | None = Query(default=None),  # noqa: B008
     ) -> list[dict[str, Any]]:
-        rows = db.list_opportunities(limit)
+        rows = db.list_opportunities(limit, status=status)
         if opportunity_type:
             rows = [row for row in rows if row["opportunity_type"] == opportunity_type]
         return rows
+
+    @application.patch("/opportunities/{opportunity_id}/status")
+    def update_opportunity_status(
+        opportunity_id: int, req: OpportunityStatusUpdate
+    ) -> dict[str, Any]:
+        updated = db.set_opportunity_status(opportunity_id, req.status)
+        if updated is None:
+            raise HTTPException(404, "Opportunity not found")
+        db.log_event("opportunity_status_changed", {"id": opportunity_id, "status": req.status})
+        return updated
 
     @application.post("/ingest")
     async def ingest(req: IngestRequest) -> dict[str, Any]:
@@ -297,20 +340,13 @@ def create_app() -> FastAPI:
         except Exception as exc:
             raise HTTPException(502, "Source fetch failed") from exc
         items = [job.to_opportunity() for job in jobs]
-        created = 0
-        for item in items:
-            try:
-                item = sanitize_opportunity(item)
-                if db.upsert_opportunity(item) is not None:
-                    created += 1
-                    INGESTED.labels(item.source).inc()
-            except GuardrailError as exc:
-                GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
+        close_source = items[0].source if items else f"{provider.id}:{entry.board_slug}"
+        counts = _persist_items(items, close_source)
         db.log_event(
             "ingestion_completed",
-            {"provider": provider.id, "fetched": len(items), "created": created},
+            {"provider": provider.id, "fetched": len(items), **counts},
         )
-        return {"provider": provider.id, "fetched": len(items), "created": created}
+        return {"provider": provider.id, "fetched": len(items), **counts}
 
     @application.post("/rank")
     def rank_opportunities(
@@ -319,7 +355,7 @@ def create_app() -> FastAPI:
     ) -> list[dict[str, Any]]:
         started = time.perf_counter()
         results = []
-        for row in db.list_opportunities(limit):
+        for row in db.list_opportunities(limit, status="active"):
             if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
                 continue
             opportunity = Opportunity(**row)
@@ -352,17 +388,12 @@ def create_app() -> FastAPI:
                 provider_name = provider.id
                 jobs = await provider.fetch(entry)
                 fetched = [job.to_opportunity() for job in jobs]
-                created = 0
-                for item in fetched:
-                    try:
-                        item = sanitize_opportunity(item)
-                        if db.upsert_opportunity(item) is not None:
-                            created += 1
-                            INGESTED.labels(item.source).inc()
-                    except GuardrailError as exc:
-                        GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
+                close_source = (
+                    fetched[0].source if fetched else f"{provider.id}:{entry.board_slug}"
+                )
+                counts = _persist_items(fetched, close_source)
                 source_results.append(
-                    {"provider": provider_name, "fetched": len(fetched), "created": created}
+                    {"provider": provider_name, "fetched": len(fetched), **counts}
                 )
             except ProviderInputError:
                 source_results.append({"provider": provider_name, "error": "invalid_provider_input"})

@@ -96,6 +96,10 @@ class OpportunityIn(BaseModel):
 class Opportunity(OpportunityIn):
     id: int
     created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime | None = None
+    last_seen_at: datetime | None = None
+    closed_at: datetime | None = None
+    status: str = Field(default="active", max_length=32)
 
 
 class MatchResult(BaseModel):

@@ -110,6 +110,7 @@ class MatchResult(BaseModel):
     rationale: str
     risks: list[str] = Field(default_factory=list)
     recommended_action: str
+    preference_scores: dict[str, float] = Field(default_factory=dict)
 
 
 class RankedOpportunity(BaseModel):

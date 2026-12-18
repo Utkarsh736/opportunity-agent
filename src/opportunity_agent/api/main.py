@@ -33,6 +33,8 @@ from ..observability.metrics import (
 from ..providers import SourceEntry, registry
 
 PUBLIC_PATHS = {"/health"}
+# Upper bound on listings scored per rank request before the result limit applies.
+_RANK_SCAN_LIMIT = 10_000
 _STATUS_CODES = {
     400: "bad_request",
     401: "unauthorized",
@@ -355,7 +357,9 @@ def create_app() -> FastAPI:
     ) -> list[dict[str, Any]]:
         started = time.perf_counter()
         results = []
-        for row in db.list_opportunities(limit, status="active"):
+        # Rank every active listing first; ``limit`` applies to the ranked
+        # output, not to retrieval, so older relevant rows are not cut unseen.
+        for row in db.list_opportunities(_RANK_SCAN_LIMIT, status="active"):
             if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
                 continue
             opportunity = Opportunity(**row)
@@ -364,6 +368,7 @@ def create_app() -> FastAPI:
                 RankedOpportunity(opportunity=opportunity, match=result).model_dump(mode="json")
             )
         results.sort(key=lambda x: x["match"]["score"], reverse=True)
+        results = results[:limit]
         RANK_LATENCY.observe(time.perf_counter() - started)
         db.log_event(
             "ranking_completed",

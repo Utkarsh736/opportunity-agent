@@ -374,6 +374,23 @@ def delete_application(application_id: int) -> bool:
     return cur.rowcount > 0
 
 
+def get_latest_event(event_types: list[str]) -> dict | None:
+    """Most recent event of the given types, with its payload decoded."""
+    if not event_types:
+        return None
+    placeholders = ",".join("?" for _ in event_types)
+    with connect() as conn:
+        row = conn.execute(
+            f"SELECT * FROM events WHERE event_type IN ({placeholders}) ORDER BY id DESC LIMIT 1",
+            tuple(event_types),
+        ).fetchone()
+    if row is None:
+        return None
+    obj = dict(row)
+    obj["event_data"] = _json_load(obj.get("event_data"), {})
+    return obj
+
+
 def log_event(event_type: str, event_data: dict) -> None:
     with connect() as conn:
         conn.execute("INSERT INTO events(event_type,event_data) VALUES(?,?)", (event_type, json.dumps(event_data)))

@@ -495,6 +495,24 @@ def delete_application_draft(draft_id: int) -> bool:
     return cur.rowcount > 0
 
 
+def get_events(event_types: list[str], limit: int = 50) -> list[dict]:
+    """Recent events of the given types, newest first, payloads decoded."""
+    if not event_types:
+        return []
+    placeholders = ",".join("?" for _ in event_types)
+    with connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM events WHERE event_type IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+            (*event_types, limit),
+        ).fetchall()
+    results = []
+    for row in rows:
+        obj = dict(row)
+        obj["event_data"] = _json_load(obj.get("event_data"), {})
+        results.append(obj)
+    return results
+
+
 def log_event(event_type: str, event_data: dict) -> None:
     with connect() as conn:
         conn.execute("INSERT INTO events(event_type,event_data) VALUES(?,?)", (event_type, json.dumps(event_data)))

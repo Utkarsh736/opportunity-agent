@@ -42,6 +42,14 @@ def _parse_sources(raw: str) -> list[dict[str, Any]]:
     return sources
 
 
+def _save_sources(sources: list[dict[str, Any]]) -> None:
+    try:
+        r = requests.put(f"{API_URL}/profile", json={"profile": profile, "sources": sources}, timeout=15)
+        if r.ok: st.success("Sources updated.")
+        else: st.error(r.text)
+    except requests.RequestException as e: st.error(str(e))
+
+
 stored = _load_stored_profile()
 saved = (stored or {}).get("profile") or {}
 with st.sidebar:
@@ -92,6 +100,27 @@ with st.sidebar:
             if r.ok: st.success("Profile saved. Discovery runs will reuse it.")
             else: st.error(r.text)
         except requests.RequestException as e: st.error(str(e))
+    st.subheader("Manage sources")
+    current_sources = (stored or {}).get("sources") or _parse_sources(sources_raw)
+    if not current_sources:
+        st.caption("No saved sources yet — add one below or paste lines above and save your profile.")
+    for i, src in enumerate(current_sources):
+        src_cols = st.columns([3, 1])
+        src_cols[0].write(_source_line(src))
+        if src_cols[1].button("Remove", key=f"src_del_{i}"):
+            _save_sources([s for j, s in enumerate(current_sources) if j != i])
+    with st.form("add_source"):
+        new_provider = st.selectbox("Provider", ["greenhouse", "lever", "auto (from URL)"])
+        new_company = st.text_input("Company")
+        new_slug = st.text_input("Board slug / token")
+        new_url = st.text_input("Board URL (for auto-detect)")
+        if st.form_submit_button("Add source"):
+            if new_provider == "auto (from URL)":
+                new_source: dict[str, Any] = {"company": new_company or "Unknown", "url": new_url}
+            else:
+                new_source = {"provider": new_provider, "company": new_company or "Unknown",
+                              "board_or_slug": new_slug}
+            _save_sources([*current_sources, new_source])
 left, right = st.columns(2)
 with left:
     st.subheader("Add opportunity")
@@ -282,6 +311,49 @@ if st.button("Run discovery now (saved profile + sources)"):
         st.session_state["ranked_rows"] = body["results"]
         st.session_state["results_caption"] = "Discovery results (dismissed listings excluded)"
     except requests.RequestException as e: st.error(f"API unavailable: {e}")
+st.subheader("Today's digest")
+if st.button("Show today's digest"):
+    try:
+        r = requests.get(f"{API_URL}/digest", timeout=30)
+        r.raise_for_status()
+        st.session_state["digest"] = r.json()
+    except requests.RequestException as e: st.error(f"API unavailable: {e}")
+digest = st.session_state.get("digest")
+if digest:
+    metrics = st.columns(3)
+    metrics[0].metric("New in last 24h", digest["new_listings_24h_count"])
+    metrics[1].metric("Shortlisted", digest["shortlisted_count"])
+    metrics[2].metric("Tracked applications", sum(digest["applications_by_status"].values()))
+    if digest["top_matches"]:
+        st.write("Top matches for your saved profile:")
+        for match in digest["top_matches"]:
+            st.write(f"- {match['score']:.0%} · {match['title']} — {match['company']}")
+    if digest["new_listings_24h"]:
+        st.write("Newest listings:")
+        for listing in digest["new_listings_24h"][:5]:
+            st.markdown(f"- [{listing['title']}]({listing['url']}) — {listing['company']}")
+    if digest["applications_by_status"]:
+        st.caption("Pipeline: " + ", ".join(f"{k} {v}" for k, v in sorted(digest["applications_by_status"].items())))
+    if digest["last_successful_run"]:
+        st.caption(f"Last successful discovery: {digest['last_successful_run']['created_at']}")
+st.subheader("Discovery history")
+if st.button("Show discovery history"):
+    try:
+        r = requests.get(f"{API_URL}/discovery/history", params={"limit": 20}, timeout=15)
+        r.raise_for_status()
+        st.session_state["discovery_history"] = r.json()
+    except requests.RequestException as e: st.error(f"API unavailable: {e}")
+for event in st.session_state.get("discovery_history", []):
+    data = event["event_data"]
+    if event["event_type"] == "discovery_failed":
+        st.write(f"{event['created_at']} · failed ({data.get('error', 'unknown error')})")
+    else:
+        st.write(
+            f"{event['created_at']} · {data.get('sources', 0)} source(s), "
+            f"{data.get('ranked', 0)} ranked, {data.get('explanations', 0)} explanations"
+        )
+        for source_result in data.get("source_results", []):
+            st.caption(source_result)
 # Results persist in session state so they survive button reruns (marks,
 # pipeline saves, draft edits) instead of vanishing after the fetching click.
 if st.session_state.get("discovery_sources"):

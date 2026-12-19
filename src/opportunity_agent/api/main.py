@@ -6,6 +6,7 @@ import secrets
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -367,7 +368,12 @@ async def _run_pipeline_locked(
             row["llm_explanation"] = None
     db.log_event(
         "workflow_completed",
-        {"sources": len(sources), "ranked": len(ranked), "explanations": explanations},
+        {
+            "sources": len(sources),
+            "ranked": len(ranked),
+            "explanations": explanations,
+            "source_results": source_results,
+        },
     )
     return {
         "workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],
@@ -609,6 +615,72 @@ def create_app() -> FastAPI:
             "stored_sources": len(stored["sources"]) if stored else 0,
             "last_successful_run": db.get_latest_event(["workflow_completed"]),
             "last_failed_run": db.get_latest_event(["discovery_failed"]),
+        }
+
+    @application.get("/discovery/history")
+    def discovery_history(
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        return db.get_events(["workflow_completed", "discovery_failed"], limit=limit)
+
+    @application.get("/digest")
+    def daily_digest() -> dict[str, Any]:
+        now = datetime.now(UTC)
+        since = now - timedelta(hours=24)
+
+        def _parsed(value: object) -> datetime | None:
+            if isinstance(value, datetime):
+                return value if value.tzinfo else value.replace(tzinfo=UTC)
+            if isinstance(value, str) and value:
+                try:
+                    parsed = datetime.fromisoformat(value)
+                except ValueError:
+                    return None
+                return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+            return None
+
+        active = db.list_opportunities(1000, status="active")
+        new_listings = [
+            {
+                "id": row["id"], "title": row["title"], "company": row["company"],
+                "url": row["url"], "created_at": row["created_at"],
+            }
+            for row in active
+            if (created := _parsed(row.get("created_at"))) is not None and created >= since
+        ][:20]
+        applications_by_status: dict[str, int] = {}
+        for application in db.list_applications():
+            applications_by_status[application["status"]] = (
+                applications_by_status.get(application["status"], 0) + 1
+            )
+        top_matches: list[dict[str, Any]] = []
+        stored = db.get_search_profile()
+        if stored is not None:
+            profile = ResumeProfile.model_validate(stored["profile"])
+            scored = []
+            for row in active:
+                if row.get("user_state") == "dismissed":
+                    continue
+                if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
+                    continue
+                opportunity = Opportunity(**row)
+                scored.append((rank(profile, opportunity).score, opportunity))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            top_matches = [
+                {
+                    "opportunity_id": opp.id, "title": opp.title,
+                    "company": opp.company, "score": score,
+                }
+                for score, opp in scored[:5]
+            ]
+        return {
+            "generated_at": now.isoformat(),
+            "new_listings_24h_count": len(new_listings),
+            "new_listings_24h": new_listings,
+            "shortlisted_count": len(db.list_opportunities(1000, user_state="shortlisted")),
+            "top_matches": top_matches,
+            "applications_by_status": applications_by_status,
+            "last_successful_run": db.get_latest_event(["workflow_completed"]),
         }
 
     @application.post("/applications", response_model=Application)

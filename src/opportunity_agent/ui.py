@@ -8,17 +8,90 @@ API_URL = os.getenv("API_URL", "http://localhost:8000")
 st.set_page_config(page_title="Opportunity Agent", layout="wide")
 st.title("Opportunity Agent")
 st.caption("Evidence-based job and freelance matching · deterministic baseline · optional free-tier LLM")
+
+
+def _load_stored_profile() -> dict[str, Any] | None:
+    try:
+        response = requests.get(f"{API_URL}/profile", timeout=5)
+        if response.ok:
+            return response.json()
+    except requests.RequestException:
+        pass
+    return None
+
+
+def _source_line(source: dict[str, Any]) -> str:
+    if source.get("url"):
+        return str(source["url"])
+    return f"{source.get('provider') or ''}:{source.get('company') or ''}:{source.get('board_or_slug') or ''}"
+
+
+def _parse_sources(raw: str) -> list[dict[str, Any]]:
+    sources: list[dict[str, Any]] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith("https://"):
+            sources.append({"company": "Unknown", "url": line})
+            continue
+        parts = [p.strip() for p in line.split(":")]
+        parts += [""] * (3 - len(parts))
+        sources.append({"provider": parts[0] or None, "company": parts[1] or "Unknown",
+                        "board_or_slug": parts[2]})
+    return sources
+
+
+stored = _load_stored_profile()
+saved = (stored or {}).get("profile") or {}
 with st.sidebar:
     st.header("Your profile")
-    headline = st.text_input("Headline", "Applied AI/ML Engineer")
-    skills_raw = st.text_area("Skills (comma-separated)", "Python, PyTorch, TensorFlow, NLP, computer vision, RAG, LLMs, FastAPI, Docker, MLflow")
-    experience = st.text_area("Experience summary", "Project-based AI/ML work; deep learning, computer vision, NLP, RAG and agentic applications.")
-    roles_raw = st.text_input("Preferred roles", "AI/ML Engineer, Data Scientist, Applied Scientist")
-    locations_raw = st.text_input("Locations", "India, Remote")
-    min_score = st.slider("Minimum match score", 0.0, 1.0, 0.25, 0.05)
-profile: dict[str, Any] = {"headline": headline, "skills": [x.strip() for x in skills_raw.split(",") if x.strip()],
+    if stored:
+        st.caption("Loaded your saved search profile.")
+    headline = st.text_input("Headline", saved.get("headline", "Applied AI/ML Engineer"), key="headline")
+    skills_raw = st.text_area(
+        "Skills (comma-separated)",
+        ", ".join(saved.get("skills") or ["Python", "PyTorch", "TensorFlow", "NLP", "computer vision", "RAG", "LLMs", "FastAPI", "Docker", "MLflow"]),
+        key="skills",
+    )
+    experience = st.text_area(
+        "Experience summary",
+        saved.get("experience", "Project-based AI/ML work; deep learning, computer vision, NLP, RAG and agentic applications."),
+        key="experience",
+    )
+    roles_raw = st.text_input(
+        "Preferred roles",
+        ", ".join(saved.get("preferred_roles") or ["AI/ML Engineer", "Data Scientist", "Applied Scientist"]),
+        key="preferred_roles",
+    )
+    locations_raw = st.text_input(
+        "Locations", ", ".join(saved.get("location_preferences") or ["India", "Remote"]), key="locations",
+    )
+    work_types_raw = st.text_input(
+        "Preferred work types",
+        ", ".join(saved.get("preferred_work_types") or ["full-time", "contract", "freelance"]),
+        key="work_types",
+    )
+    min_score = st.slider(
+        "Minimum match score", 0.0, 1.0, float(saved.get("minimum_match_score", 0.25)), 0.05, key="min_score",
+    )
+    sources_raw = st.text_area(
+        "Discovery sources (one per line: provider:company:slug, or a board URL)",
+        "\n".join(_source_line(s) for s in (stored or {}).get("sources") or []),
+        key="discovery_sources",
+        help="Saved with your profile and fetched on every discovery run.",
+    )
+    profile: dict[str, Any] = {"headline": headline, "skills": [x.strip() for x in skills_raw.split(",") if x.strip()],
            "experience": experience, "preferred_roles": [x.strip() for x in roles_raw.split(",") if x.strip()],
-           "location_preferences": [x.strip() for x in locations_raw.split(",") if x.strip()], "minimum_match_score": min_score}
+           "location_preferences": [x.strip() for x in locations_raw.split(",") if x.strip()],
+           "preferred_work_types": [x.strip() for x in work_types_raw.split(",") if x.strip()],
+           "minimum_match_score": min_score}
+    if st.button("Save profile and sources"):
+        try:
+            r = requests.put(f"{API_URL}/profile", json={"profile": profile, "sources": _parse_sources(sources_raw)}, timeout=15)
+            if r.ok: st.success("Profile saved. Discovery runs will reuse it.")
+            else: st.error(r.text)
+        except requests.RequestException as e: st.error(str(e))
 left, right = st.columns(2)
 with left:
     st.subheader("Add opportunity")
@@ -53,19 +126,65 @@ with right:
                 else: st.error(r.text)
             except requests.RequestException as e: st.error(str(e))
 st.divider()
+
+
+def _show_rows(rows: list[dict[str, Any]]) -> None:
+    if not rows: st.info("No opportunities yet. Add one or ingest a public board.")
+    for row in rows:
+        op, match = row["opportunity"], row["match"]
+        with st.expander(f"{match['score']:.0%} · {op['title']} — {op['company']} · {op['opportunity_type']}"):
+            st.markdown(f"[{op['title']}]({op['url']})")
+            st.write(match["rationale"])
+            st.write("Matched skills:", ", ".join(match["matched_skills"]) or "None detected")
+            st.write("Potential gaps:", ", ".join(match["missing_skills"]) or "None listed")
+            if match["risks"]: st.warning(" · ".join(match["risks"]))
+            st.caption(match["recommended_action"])
+            status = st.selectbox(
+                "Pipeline status",
+                ["saved", "applied", "screening", "interview", "offer", "rejected", "withdrawn"],
+                key=f"app_status_{op['id']}",
+            )
+            if st.button("Save to pipeline", key=f"app_save_{op['id']}"):
+                try:
+                    r = requests.post(f"{API_URL}/applications", json={"opportunity_id": op["id"], "status": status}, timeout=15)
+                    if r.ok: st.success("Saved to your pipeline.")
+                    else: st.error(r.text)
+                except requests.RequestException as e: st.error(str(e))
+            if st.button("Draft application", key=f"draft_{op['id']}"):
+                try:
+                    r = requests.post(f"{API_URL}/applications/draft", json={"opportunity_id": op["id"], "profile": profile}, timeout=60)
+                    if r.ok:
+                        body = r.json()
+                        st.caption(f"Draft ({body['source']}): {body['subject']}")
+                        st.text_area("Draft", body["draft"], height=220, key=f"draft_text_{op['id']}")
+                    else: st.error(r.text)
+                except requests.RequestException as e: st.error(str(e))
+
+
 if st.button("Rank all opportunities", type="primary"):
     try:
         response = requests.post(f"{API_URL}/rank", params={"limit": 500}, json=profile, timeout=60)
         response.raise_for_status()
-        rows = response.json()
-        if not rows: st.info("No opportunities yet. Add one or ingest a public board.")
-        for row in rows:
-            op, match = row["opportunity"], row["match"]
-            with st.expander(f"{match['score']:.0%} · {op['title']} — {op['company']} · {op['opportunity_type']}"):
-                st.markdown(f"[{op['title']}]({op['url']})")
-                st.write(match["rationale"])
-                st.write("Matched skills:", ", ".join(match["matched_skills"]) or "None detected")
-                st.write("Potential gaps:", ", ".join(match["missing_skills"]) or "None listed")
-                if match["risks"]: st.warning(" · ".join(match["risks"]))
-                st.caption(match["recommended_action"])
+        _show_rows(response.json())
+    except requests.RequestException as e: st.error(f"API unavailable: {e}")
+st.subheader("Application pipeline")
+if st.button("Show pipeline"):
+    try:
+        apps = requests.get(f"{API_URL}/applications", timeout=15).json()
+        opps = {o["id"]: o for o in requests.get(f"{API_URL}/opportunities", timeout=15).json()}
+        if not apps: st.info("No applications tracked yet. Rank opportunities and save one to the pipeline.")
+        for app in apps:
+            opp = opps.get(app["opportunity_id"], {})
+            label = f"{opp.get('title', 'Opportunity')} — {opp.get('company', '')}".strip(" —")
+            st.write(f"**{app['status']}** · {label}" + (f" · applied {app['applied_at']}" if app.get("applied_at") else ""))
+            if app.get("notes"): st.caption(app["notes"])
+    except requests.RequestException as e: st.error(f"API unavailable: {e}")
+if st.button("Run discovery now (saved profile + sources)"):
+    try:
+        response = requests.post(f"{API_URL}/discovery/run", json={}, timeout=120)
+        response.raise_for_status()
+        body = response.json()
+        for source_result in body["sources"]:
+            st.write(source_result)
+        _show_rows(body["results"])
     except requests.RequestException as e: st.error(f"API unavailable: {e}")

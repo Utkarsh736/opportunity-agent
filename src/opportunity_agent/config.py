@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     privacy_block_emails: bool = True
     privacy_block_phones: bool = True
     privacy_block_profile_urls: bool = True
+    # Seconds between automatic discovery runs over the stored profile's
+    # sources; 0 (default) disables the background loop.
+    discovery_interval_seconds: int = Field(default=0, ge=0, le=604_800)
     model_config = SettingsConfigDict(env_file=".env", extra="forbid", case_sensitive=False)
 
     @field_validator("database_url")

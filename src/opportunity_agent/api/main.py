@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -16,13 +17,24 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .. import db
-from ..agents.llm import explain_match
+from ..agents.llm import draft_application, explain_match
 from ..config import settings
 from ..guardrails import GuardrailError, sanitize_opportunity
 from ..http.errors import SafeHTTPError
 from ..http.providers import ProviderInputError
 from ..matching.ranker import rank
-from ..models import Opportunity, OpportunityIn, RankedOpportunity, ResumeProfile
+from ..models import (
+    Application,
+    ApplicationIn,
+    ApplicationStatus,
+    ApplicationUpdate,
+    DraftRequest,
+    DraftResult,
+    Opportunity,
+    OpportunityIn,
+    RankedOpportunity,
+    ResumeProfile,
+)
 from ..observability.metrics import (
     GUARDRAIL_BLOCKS,
     INGESTED,
@@ -33,6 +45,8 @@ from ..observability.metrics import (
 from ..providers import SourceEntry, registry
 
 PUBLIC_PATHS = {"/health"}
+# Upper bound on listings scored per rank request before the result limit applies.
+_RANK_SCAN_LIMIT = 10_000
 _STATUS_CODES = {
     400: "bad_request",
     401: "unauthorized",
@@ -145,7 +159,18 @@ class RequestSizeLimitMiddleware:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
-    yield
+    task: asyncio.Task | None = None
+    if settings.discovery_interval_seconds > 0:
+        task = asyncio.create_task(_discovery_loop(settings.discovery_interval_seconds))
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 class IngestRequest(BaseModel):
@@ -167,12 +192,170 @@ class WorkflowSource(BaseModel):
 
 
 class WorkflowRequest(BaseModel):
+    """Profile/sources may be omitted to fall back to the stored search profile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    profile: ResumeProfile | None = None
+    # None means "use stored sources"; an explicit [] means "no discovery".
+    sources: list[WorkflowSource] | None = Field(default=None, max_length=20)
+    limit: int = Field(default=100, ge=1, le=500)
+    explain_top_n: int = Field(default=5, ge=0, le=10)
+
+
+class StoredProfileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     profile: ResumeProfile
     sources: list[WorkflowSource] = Field(default_factory=list, max_length=20)
-    limit: int = Field(default=100, ge=1, le=500)
-    explain_top_n: int = Field(default=5, ge=0, le=10)
+
+
+OpportunityStatus = Literal["active", "closed", "expired"]
+
+
+class OpportunityStatusUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: OpportunityStatus
+
+
+def _persist_items(items: list[Any], close_source: str | None) -> dict[str, int]:
+    """Sanitize + upsert fetched items, then close listings gone from the board."""
+    created = updated = 0
+    seen_urls: list[str] = []
+    for item in items:
+        seen_urls.append(str(item.url))
+        try:
+            clean = sanitize_opportunity(item)
+            _oid, outcome = db.upsert_opportunity_detailed(clean)
+            if outcome == "created":
+                created += 1
+                INGESTED.labels(clean.source).inc()
+            elif outcome == "updated":
+                updated += 1
+        except GuardrailError as exc:
+            GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
+    closed = db.mark_missing_closed(close_source, seen_urls) if close_source else 0
+    return {"created": created, "updated": updated, "closed": closed}
+
+
+def _resolve_profile_sources(
+    profile: ResumeProfile | None, sources: list[WorkflowSource] | None
+) -> tuple[ResumeProfile, list[WorkflowSource]]:
+    """Fall back to the stored search profile for anything omitted."""
+    stored = db.get_search_profile()
+    resolved_profile = profile
+    if resolved_profile is None and stored is not None:
+        resolved_profile = ResumeProfile.model_validate(stored["profile"])
+    resolved_sources = sources
+    if resolved_sources is None:
+        resolved_sources = (
+            [WorkflowSource.model_validate(s) for s in stored["sources"]]
+            if stored is not None
+            else []
+        )
+    if resolved_profile is None:
+        raise HTTPException(
+            422, "No profile supplied and no stored search profile exists; PUT /profile first"
+        )
+    return resolved_profile, resolved_sources
+
+
+async def _discover(sources: list[WorkflowSource]) -> list[dict[str, Any]]:
+    source_results: list[dict[str, Any]] = []
+    for source in sources:
+        provider_name = source.provider or "auto"
+        try:
+            entry = SourceEntry(
+                provider=source.provider,
+                company=source.company,
+                board_slug=source.board_or_slug,
+                url=source.url,
+            )
+            provider = registry.resolve(entry)
+            provider_name = provider.id
+            jobs = await provider.fetch(entry)
+            fetched = [job.to_opportunity() for job in jobs]
+            close_source = fetched[0].source if fetched else f"{provider.id}:{entry.board_slug}"
+            counts = _persist_items(fetched, close_source)
+            source_results.append({"provider": provider_name, "fetched": len(fetched), **counts})
+        except ProviderInputError:
+            source_results.append({"provider": provider_name, "error": "invalid_provider_input"})
+        except SafeHTTPError as exc:
+            source_results.append({"provider": provider_name, "error": exc.code})
+        except Exception as exc:  # noqa: BLE001 - isolate a single failing source
+            source_results.append({"provider": provider_name, "error": type(exc).__name__})
+    return source_results
+
+
+def _ranked_rows(profile: ResumeProfile, limit: int) -> list[dict[str, Any]]:
+    started = time.perf_counter()
+    results = []
+    # Rank every active listing first; ``limit`` applies to the ranked
+    # output, not to retrieval, so older relevant rows are not cut unseen.
+    for row in db.list_opportunities(_RANK_SCAN_LIMIT, status="active"):
+        if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
+            continue
+        opportunity = Opportunity(**row)
+        result = rank(profile, opportunity)
+        results.append(RankedOpportunity(opportunity=opportunity, match=result).model_dump(mode="json"))
+    results.sort(key=lambda x: x["match"]["score"], reverse=True)
+    results = results[:limit]
+    RANK_LATENCY.observe(time.perf_counter() - started)
+    db.log_event("ranking_completed", {"count": len(results), "profile_skills": len(profile.skills)})
+    return results
+
+
+async def _run_pipeline(
+    profile: ResumeProfile, sources: list[WorkflowSource], limit: int, explain_top_n: int
+) -> dict[str, Any]:
+    """Discovery -> guardrails/dedup/lifecycle -> rank -> optional explanations."""
+    source_results = await _discover(sources)
+    ranked = _ranked_rows(profile, limit)
+    explanations = 0
+    max_explanations = max(0, min(explain_top_n, settings.llm_max_explanations))
+    for row in ranked[:max_explanations]:
+        try:
+            explanation = await explain_match(
+                profile.model_dump(), row["opportunity"], row["match"]
+            )
+            if explanation:
+                row["llm_explanation"] = explanation
+                explanations += 1
+        except Exception:  # noqa: BLE001 - explanations are optional and must not fail the run
+            row["llm_explanation"] = None
+    db.log_event(
+        "workflow_completed",
+        {"sources": len(sources), "ranked": len(ranked), "explanations": explanations},
+    )
+    return {
+        "workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],
+        "sources": source_results,
+        "ranked_count": len(ranked),
+        "llm_explanations": explanations,
+        "results": ranked,
+    }
+
+
+async def _discovery_once() -> dict[str, Any] | None:
+    """One recurring-discovery pass over the stored profile, if one exists."""
+    stored = db.get_search_profile()
+    if stored is None:
+        return None
+    profile, sources = _resolve_profile_sources(None, None)
+    return await _run_pipeline(profile, sources, limit=100, explain_top_n=0)
+
+
+async def _discovery_loop(interval_seconds: int) -> None:
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await _discovery_once()
+        except Exception as exc:  # noqa: BLE001 - the loop must survive a failed pass
+            try:
+                db.log_event("discovery_failed", {"error": type(exc).__name__})
+            except Exception:  # noqa: BLE001, S110 - logging must not kill the loop either
+                pass
 
 
 def create_app() -> FastAPI:
@@ -192,7 +375,7 @@ def create_app() -> FastAPI:
             CORSMiddleware,
             allow_origins=origins,
             allow_credentials=False,
-            allow_methods=["GET", "POST"],
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
             allow_headers=["Authorization", "Content-Type", "X-API-Token"],
             max_age=600,
         )
@@ -262,22 +445,36 @@ def create_app() -> FastAPI:
         except GuardrailError as exc:
             GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
             raise HTTPException(422, str(exc)) from exc
-        item_id = db.upsert_opportunity(item)
-        if item_id is None:
-            return {"status": "duplicate", "url": str(item.url)}
-        INGESTED.labels(item.source).inc()
-        db.log_event("opportunity_ingested", {"id": item_id, "source": item.source})
-        return {"status": "created", "id": item_id}
+        item_id, outcome = db.upsert_opportunity_detailed(item)
+        if outcome == "created":
+            INGESTED.labels(item.source).inc()
+        db.log_event(
+            "opportunity_ingested" if outcome == "created" else "opportunity_updated",
+            {"id": item_id, "source": item.source, "outcome": outcome},
+        )
+        status = "created" if outcome == "created" else "updated" if outcome == "updated" else "duplicate"
+        return {"status": status, "id": item_id, "url": str(item.url)}
 
     @application.get("/opportunities")
     def get_opportunities(
         limit: int = Query(default=100, ge=1, le=500),
         opportunity_type: str | None = Query(default=None, max_length=50),
+        status: OpportunityStatus | None = Query(default=None),  # noqa: B008
     ) -> list[dict[str, Any]]:
-        rows = db.list_opportunities(limit)
+        rows = db.list_opportunities(limit, status=status)
         if opportunity_type:
             rows = [row for row in rows if row["opportunity_type"] == opportunity_type]
         return rows
+
+    @application.patch("/opportunities/{opportunity_id}/status")
+    def update_opportunity_status(
+        opportunity_id: int, req: OpportunityStatusUpdate
+    ) -> dict[str, Any]:
+        updated = db.set_opportunity_status(opportunity_id, req.status)
+        if updated is None:
+            raise HTTPException(404, "Opportunity not found")
+        db.log_event("opportunity_status_changed", {"id": opportunity_id, "status": req.status})
+        return updated
 
     @application.post("/ingest")
     async def ingest(req: IngestRequest) -> dict[str, Any]:
@@ -297,103 +494,97 @@ def create_app() -> FastAPI:
         except Exception as exc:
             raise HTTPException(502, "Source fetch failed") from exc
         items = [job.to_opportunity() for job in jobs]
-        created = 0
-        for item in items:
-            try:
-                item = sanitize_opportunity(item)
-                if db.upsert_opportunity(item) is not None:
-                    created += 1
-                    INGESTED.labels(item.source).inc()
-            except GuardrailError as exc:
-                GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
+        close_source = items[0].source if items else f"{provider.id}:{entry.board_slug}"
+        counts = _persist_items(items, close_source)
         db.log_event(
             "ingestion_completed",
-            {"provider": provider.id, "fetched": len(items), "created": created},
+            {"provider": provider.id, "fetched": len(items), **counts},
         )
-        return {"provider": provider.id, "fetched": len(items), "created": created}
+        return {"provider": provider.id, "fetched": len(items), **counts}
+
+    @application.get("/profile")
+    def get_profile() -> dict[str, Any]:
+        stored = db.get_search_profile()
+        if stored is None:
+            raise HTTPException(404, "No stored search profile")
+        return stored
+
+    @application.put("/profile")
+    def put_profile(req: StoredProfileRequest) -> dict[str, Any]:
+        stored = db.save_search_profile(
+            req.profile.model_dump(mode="json"),
+            [s.model_dump(mode="json") for s in req.sources],
+        )
+        db.log_event("search_profile_saved", {"sources": len(req.sources)})
+        return stored
 
     @application.post("/rank")
     def rank_opportunities(
         profile: ResumeProfile,
         limit: int = Query(default=100, ge=1, le=500),
     ) -> list[dict[str, Any]]:
-        started = time.perf_counter()
-        results = []
-        for row in db.list_opportunities(limit):
-            if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
-                continue
-            opportunity = Opportunity(**row)
-            result = rank(profile, opportunity)
-            results.append(
-                RankedOpportunity(opportunity=opportunity, match=result).model_dump(mode="json")
-            )
-        results.sort(key=lambda x: x["match"]["score"], reverse=True)
-        RANK_LATENCY.observe(time.perf_counter() - started)
-        db.log_event(
-            "ranking_completed",
-            {"count": len(results), "profile_skills": len(profile.skills)},
-        )
-        return results
+        return _ranked_rows(profile, limit)
 
     @application.post("/workflow/run")
     async def run_workflow(req: WorkflowRequest) -> dict[str, Any]:
         """Orchestrate discovery -> guardrails/dedup -> match/rank -> optional explanations."""
-        source_results: list[dict[str, Any]] = []
-        for source in req.sources:
-            provider_name = source.provider or "auto"
-            try:
-                entry = SourceEntry(
-                    provider=source.provider,
-                    company=source.company,
-                    board_slug=source.board_or_slug,
-                    url=source.url,
-                )
-                provider = registry.resolve(entry)
-                provider_name = provider.id
-                jobs = await provider.fetch(entry)
-                fetched = [job.to_opportunity() for job in jobs]
-                created = 0
-                for item in fetched:
-                    try:
-                        item = sanitize_opportunity(item)
-                        if db.upsert_opportunity(item) is not None:
-                            created += 1
-                            INGESTED.labels(item.source).inc()
-                    except GuardrailError as exc:
-                        GUARDRAIL_BLOCKS.labels(str(exc)[:80]).inc()
-                source_results.append(
-                    {"provider": provider_name, "fetched": len(fetched), "created": created}
-                )
-            except ProviderInputError:
-                source_results.append({"provider": provider_name, "error": "invalid_provider_input"})
-            except SafeHTTPError as exc:
-                source_results.append({"provider": provider_name, "error": exc.code})
-            except Exception as exc:  # noqa: BLE001 - isolate a single failing source
-                source_results.append({"provider": provider_name, "error": type(exc).__name__})
-        ranked = rank_opportunities(req.profile, req.limit)
-        explanations = 0
-        max_explanations = max(0, min(req.explain_top_n, settings.llm_max_explanations))
-        for row in ranked[:max_explanations]:
-            try:
-                explanation = await explain_match(
-                    req.profile.model_dump(), row["opportunity"], row["match"]
-                )
-                if explanation:
-                    row["llm_explanation"] = explanation
-                    explanations += 1
-            except Exception:  # noqa: BLE001 - explanations are optional and must not fail the run
-                row["llm_explanation"] = None
+        profile, sources = _resolve_profile_sources(req.profile, req.sources)
+        return await _run_pipeline(profile, sources, req.limit, req.explain_top_n)
+
+    @application.post("/discovery/run")
+    async def run_discovery(req: WorkflowRequest) -> dict[str, Any]:
+        """Run one discovery pass; omitted fields come from the stored profile."""
+        profile, sources = _resolve_profile_sources(req.profile, req.sources)
+        return await _run_pipeline(profile, sources, req.limit, req.explain_top_n)
+
+    @application.post("/applications", response_model=Application)
+    def add_application(req: ApplicationIn) -> dict[str, Any]:
+        if db.get_opportunity(req.opportunity_id) is None:
+            raise HTTPException(404, "Opportunity not found")
+        row = db.upsert_application(req.opportunity_id, req.status, req.notes)
         db.log_event(
-            "workflow_completed",
-            {"sources": len(req.sources), "ranked": len(ranked), "explanations": explanations},
+            "application_upserted", {"opportunity_id": req.opportunity_id, "status": req.status}
         )
-        return {
-            "workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],
-            "sources": source_results,
-            "ranked_count": len(ranked),
-            "llm_explanations": explanations,
-            "results": ranked,
-        }
+        return Application(**row).model_dump(mode="json")
+
+    @application.get("/applications", response_model=list[Application])
+    def get_applications(
+        status: ApplicationStatus | None = Query(default=None),  # noqa: B008
+    ) -> list[dict[str, Any]]:
+        return [Application(**row).model_dump(mode="json") for row in db.list_applications(status)]
+
+    @application.patch("/applications/{application_id}", response_model=Application)
+    def update_application(application_id: int, req: ApplicationUpdate) -> dict[str, Any]:
+        row = db.update_application(application_id, status=req.status, notes=req.notes)
+        if row is None:
+            raise HTTPException(404, "Application not found")
+        db.log_event("application_updated", {"id": application_id, "status": row["status"]})
+        return Application(**row).model_dump(mode="json")
+
+    @application.delete("/applications/{application_id}")
+    def delete_application(application_id: int) -> dict[str, Any]:
+        if not db.delete_application(application_id):
+            raise HTTPException(404, "Application not found")
+        return {"status": "deleted", "id": application_id}
+
+    @application.post("/applications/draft", response_model=DraftResult)
+    async def create_draft(req: DraftRequest) -> DraftResult:
+        row = db.get_opportunity(req.opportunity_id)
+        if row is None:
+            raise HTTPException(404, "Opportunity not found")
+        profile = req.profile
+        if profile is None:
+            stored = db.get_search_profile()
+            profile = (
+                ResumeProfile.model_validate(stored["profile"]) if stored else ResumeProfile()
+            )
+        opportunity = Opportunity(**row)
+        match = rank(profile, opportunity)
+        return await draft_application(
+            profile.model_dump(mode="json"),
+            opportunity.model_dump(mode="json"),
+            match.model_dump(mode="json"),
+        )
 
     return application
 

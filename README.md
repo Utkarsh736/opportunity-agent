@@ -11,7 +11,11 @@ A modular starter for discovering job and freelance opportunities, matching them
 - Outbound LLM privacy guard and strict-schema explanation gateway (no profile sent by default)
 - Hardened API (consistent error envelope, request size limits, strict models, optional API token, locked CORS, lifespan startup, validated `.env`)
 - SQLite persistence with deduplication
-- Deterministic TF-IDF + skill/role ranking baseline (no hosted embedding dependency)
+- Persistent search profile (`GET`/`PUT /profile`): preferences and discovery sources are stored once and reused by the UI, workflow, and scheduler instead of being re-entered
+- Recurring discovery: `POST /discovery/run` (or set `DISCOVERY_INTERVAL_SECONDS` to run it in-process on an interval) fetches the stored sources, updates known listings, closes listings that vanished from a board, and ranks the active set — closed/expired listings stay out of recommendations (`GET /opportunities?status=…`, `PATCH /opportunities/{id}/status`)
+- Application tracker (`/applications`): save opportunities to a pipeline (`saved → applied → screening → interview → offer/rejected/withdrawn`) with notes and an automatic `applied_at`
+- Application drafts (`POST /applications/draft`): LLM-generated when configured (same privacy/integrity gateway as explanations), otherwise a deterministic local template built only from profile/listing/computed-match facts
+- Deterministic TF-IDF + skill/role ranking baseline (no hosted embedding dependency), now also scoring location, work-type, and workplace preferences; `/rank` scores every active listing before applying its result limit
 - Prometheus metrics, event logs, evaluation table
 - Golden-set evaluation, pytest + security tests, optional Ragas integration point, Locust smoke load test
 - Docker/Compose and GitHub Actions CI with ruff, mypy, and coverage gate
@@ -88,3 +92,5 @@ curl -X POST http://localhost:8000/workflow/run \\
 ```
 
 The workflow is intentionally bounded (maximum 20 source requests per run and 10 LLM explanations) to limit accidental API usage. The LLM is an optional explanation agent only; the score remains deterministic and auditable.
+
+Profile and sources are optional in `POST /workflow/run` and `POST /discovery/run`: omitted values fall back to the stored search profile (`PUT /profile`), so a discovery pass is just `POST /discovery/run` with `{}`. Set `DISCOVERY_INTERVAL_SECONDS` (for example `86400` for daily) to have the API process run that pass itself on an interval; it is disabled by default (`0`) and a failed pass is logged as a `discovery_failed` event without stopping the loop. Re-fetched listings update in place (the ingest/discovery responses report `created`/`updated`/`closed` counts), and listings that disappear from a board are marked `closed` and excluded from ranking until seen again.

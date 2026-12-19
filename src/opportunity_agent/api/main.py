@@ -25,6 +25,9 @@ from ..http.providers import ProviderInputError
 from ..matching.ranker import rank
 from ..models import (
     Application,
+    ApplicationDraft,
+    ApplicationDraftIn,
+    ApplicationDraftUpdate,
     ApplicationIn,
     ApplicationStatus,
     ApplicationUpdate,
@@ -651,11 +654,53 @@ def create_app() -> FastAPI:
             )
         opportunity = Opportunity(**row)
         match = rank(profile, opportunity)
-        return await draft_application(
+        result = await draft_application(
             profile.model_dump(mode="json"),
             opportunity.model_dump(mode="json"),
             match.model_dump(mode="json"),
         )
+        saved = db.upsert_application_draft(
+            req.opportunity_id, result.subject, result.draft, result.source
+        )
+        result.id = int(saved["id"])
+        db.log_event("application_draft_generated", {"opportunity_id": req.opportunity_id})
+        return result
+
+    @application.post("/applications/drafts", response_model=ApplicationDraft)
+    def save_draft(req: ApplicationDraftIn) -> dict[str, Any]:
+        if db.get_opportunity(req.opportunity_id) is None:
+            raise HTTPException(404, "Opportunity not found")
+        row = db.upsert_application_draft(req.opportunity_id, req.subject, req.body, req.source)
+        return ApplicationDraft(**row).model_dump(mode="json")
+
+    @application.get("/applications/drafts", response_model=list[ApplicationDraft])
+    def get_drafts(
+        opportunity_id: int | None = Query(default=None, ge=1),
+    ) -> list[dict[str, Any]]:
+        return [
+            ApplicationDraft(**row).model_dump(mode="json")
+            for row in db.list_application_drafts(opportunity_id)
+        ]
+
+    @application.get("/applications/drafts/{draft_id}", response_model=ApplicationDraft)
+    def get_draft(draft_id: int) -> dict[str, Any]:
+        row = db.get_application_draft(draft_id)
+        if row is None:
+            raise HTTPException(404, "Draft not found")
+        return ApplicationDraft(**row).model_dump(mode="json")
+
+    @application.patch("/applications/drafts/{draft_id}", response_model=ApplicationDraft)
+    def update_draft(draft_id: int, req: ApplicationDraftUpdate) -> dict[str, Any]:
+        row = db.update_application_draft(draft_id, subject=req.subject, body=req.body)
+        if row is None:
+            raise HTTPException(404, "Draft not found")
+        return ApplicationDraft(**row).model_dump(mode="json")
+
+    @application.delete("/applications/drafts/{draft_id}")
+    def delete_draft(draft_id: int) -> dict[str, Any]:
+        if not db.delete_application_draft(draft_id):
+            raise HTTPException(404, "Draft not found")
+        return {"status": "deleted", "id": draft_id}
 
     return application
 

@@ -142,6 +142,38 @@ def _mark(opportunity_id: int, state: str | None) -> None:
     except requests.RequestException as e: st.error(str(e))
 
 
+def _set_draft(opportunity_id: int, data: dict[str, Any]) -> None:
+    # Drop editor widget state so the text fields re-seed from the new draft.
+    st.session_state.pop(f"draft_subject_{opportunity_id}", None)
+    st.session_state.pop(f"draft_body_{opportunity_id}", None)
+    st.session_state[f"draft_data_{opportunity_id}"] = {
+        "id": data.get("id"), "subject": data.get("subject", ""),
+        "body": data.get("body", data.get("draft", "")), "source": data.get("source", "manual"),
+    }
+
+
+def _generate_draft(opportunity_id: int) -> None:
+    try:
+        r = requests.post(f"{API_URL}/applications/draft", json={"opportunity_id": opportunity_id, "profile": profile}, timeout=60)
+        if r.ok: _set_draft(opportunity_id, r.json())
+        else: st.error(r.text)
+    except requests.RequestException as e: st.error(str(e))
+
+
+def _save_draft(opportunity_id: int, subject: str, body: str) -> None:
+    draft_id = (st.session_state.get(f"draft_data_{opportunity_id}") or {}).get("id")
+    try:
+        if draft_id:
+            r = requests.patch(f"{API_URL}/applications/drafts/{draft_id}", json={"subject": subject, "body": body}, timeout=15)
+        else:
+            r = requests.post(f"{API_URL}/applications/drafts", json={"opportunity_id": opportunity_id, "subject": subject, "body": body, "source": "manual"}, timeout=15)
+        if r.ok:
+            _set_draft(opportunity_id, r.json())
+            st.success("Draft saved.")
+        else: st.error(r.text)
+    except requests.RequestException as e: st.error(str(e))
+
+
 def _show_rows(rows: list[dict[str, Any]]) -> None:
     if not rows: st.info("No opportunities yet. Add one or ingest a public board.")
     for row in rows:
@@ -168,15 +200,31 @@ def _show_rows(rows: list[dict[str, Any]]) -> None:
                     if r.ok: st.success("Saved to your pipeline.")
                     else: st.error(r.text)
                 except requests.RequestException as e: st.error(str(e))
-            if st.button("Draft application", key=f"draft_{op['id']}"):
+            draft_data = st.session_state.get(f"draft_data_{op['id']}")
+            draft_cols = st.columns(2)
+            if draft_cols[0].button("Draft application", key=f"draft_{op['id']}"):
                 try:
-                    r = requests.post(f"{API_URL}/applications/draft", json={"opportunity_id": op["id"], "profile": profile}, timeout=60)
-                    if r.ok:
-                        body = r.json()
-                        st.caption(f"Draft ({body['source']}): {body['subject']}")
-                        st.text_area("Draft", body["draft"], height=220, key=f"draft_text_{op['id']}")
-                    else: st.error(r.text)
+                    existing = requests.get(f"{API_URL}/applications/drafts", params={"opportunity_id": op["id"]}, timeout=15)
+                    existing.raise_for_status()
+                    saved_drafts = existing.json()
+                    if saved_drafts:
+                        _set_draft(op["id"], saved_drafts[0])
+                    else:
+                        _generate_draft(op["id"])
                 except requests.RequestException as e: st.error(str(e))
+                draft_data = st.session_state.get(f"draft_data_{op['id']}")
+            if draft_cols[1].button("Regenerate draft", key=f"redraft_{op['id']}"):
+                _generate_draft(op["id"])
+                draft_data = st.session_state.get(f"draft_data_{op['id']}")
+            if draft_data:
+                subject_key, body_key = f"draft_subject_{op['id']}", f"draft_body_{op['id']}"
+                if subject_key not in st.session_state: st.session_state[subject_key] = draft_data["subject"]
+                if body_key not in st.session_state: st.session_state[body_key] = draft_data["body"]
+                st.caption(f"Draft ({draft_data.get('source', 'saved')}) — edit, then save")
+                new_subject = st.text_input("Subject", key=subject_key)
+                new_body = st.text_area("Draft", height=220, key=body_key)
+                if st.button("Save draft", key=f"save_draft_{op['id']}"):
+                    _save_draft(op["id"], new_subject, new_body)
 
 
 if st.button("Rank all opportunities", type="primary"):
@@ -187,17 +235,44 @@ if st.button("Rank all opportunities", type="primary"):
         st.session_state["results_caption"] = "Ranked opportunities (dismissed listings excluded)"
     except requests.RequestException as e: st.error(f"API unavailable: {e}")
 st.subheader("Application pipeline")
-if st.button("Show pipeline"):
-    try:
-        apps = requests.get(f"{API_URL}/applications", timeout=15).json()
-        opps = {o["id"]: o for o in requests.get(f"{API_URL}/opportunities", timeout=15).json()}
-        if not apps: st.info("No applications tracked yet. Rank opportunities and save one to the pipeline.")
-        for app in apps:
-            opp = opps.get(app["opportunity_id"], {})
-            label = f"{opp.get('title', 'Opportunity')} — {opp.get('company', '')}".strip(" —")
-            st.write(f"**{app['status']}** · {label}" + (f" · applied {app['applied_at']}" if app.get("applied_at") else ""))
-            if app.get("notes"): st.caption(app["notes"])
-    except requests.RequestException as e: st.error(f"API unavailable: {e}")
+try:
+    apps = requests.get(f"{API_URL}/applications", timeout=15)
+    apps.raise_for_status()
+    opps = {o["id"]: o for o in requests.get(f"{API_URL}/opportunities", params={"limit": 500}, timeout=15).json()}
+    if not apps.json(): st.info("No applications tracked yet. Rank opportunities and save one to the pipeline.")
+    for app in apps.json():
+        opp = opps.get(app["opportunity_id"], {})
+        label = f"{opp.get('title', 'Opportunity')} — {opp.get('company', '')}".strip(" —")
+        st.write(f"**{label}**" + (f" · applied {app['applied_at']}" if app.get("applied_at") else ""))
+        status_options = ["saved", "applied", "screening", "interview", "offer", "rejected", "withdrawn"]
+        new_status = st.selectbox(
+            "Status", status_options,
+            index=status_options.index(app["status"]) if app["status"] in status_options else 0,
+            key=f"pipe_status_{app['id']}",
+        )
+        new_notes = st.text_area("Notes", value=app.get("notes", ""), height=70, key=f"pipe_notes_{app['id']}")
+        pipe_cols = st.columns(2)
+        if pipe_cols[0].button("Save changes", key=f"pipe_save_{app['id']}"):
+            try:
+                r = requests.patch(f"{API_URL}/applications/{app['id']}", json={"status": new_status, "notes": new_notes}, timeout=15)
+                if r.ok: st.success("Pipeline updated.")
+                else: st.error(r.text)
+            except requests.RequestException as e: st.error(str(e))
+        if pipe_cols[1].button("Remove from pipeline", key=f"pipe_del_{app['id']}"):
+            try:
+                r = requests.delete(f"{API_URL}/applications/{app['id']}", timeout=15)
+                if r.ok: st.rerun()
+                else: st.error(r.text)
+            except requests.RequestException as e: st.error(str(e))
+except requests.RequestException as e: st.error(f"API unavailable: {e}")
+st.subheader("Shortlist")
+try:
+    shortlisted = requests.get(f"{API_URL}/opportunities", params={"user_state": "shortlisted", "limit": "500"}, timeout=15)
+    shortlisted.raise_for_status()
+    if not shortlisted.json(): st.info("Nothing shortlisted yet. Use Shortlist on a result above.")
+    for opp in shortlisted.json():
+        st.markdown(f"- [{opp['title']}]({opp['url']}) — {opp['company']}")
+except requests.RequestException as e: st.error(f"API unavailable: {e}")
 if st.button("Run discovery now (saved profile + sources)"):
     try:
         response = requests.post(f"{API_URL}/discovery/run", json={}, timeout=120)

@@ -80,6 +80,13 @@ def init_db() -> None:
           applied_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           updated_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS application_drafts (
+          id INTEGER PRIMARY KEY,
+          opportunity_id INTEGER NOT NULL UNIQUE REFERENCES opportunities(id),
+          subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+          source TEXT NOT NULL DEFAULT 'manual',
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT
+        );
         """)
         _ensure_column(conn, "opportunities", "raw_description", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "opportunities", "integrity_findings", "TEXT NOT NULL DEFAULT '[]'")
@@ -414,6 +421,78 @@ def get_latest_event(event_types: list[str]) -> dict | None:
     obj = dict(row)
     obj["event_data"] = _json_load(obj.get("event_data"), {})
     return obj
+
+
+def upsert_application_draft(
+    opportunity_id: int, subject: str, body: str, source: str
+) -> dict:
+    """Save the (single, editable) draft for an opportunity."""
+    now = datetime.now(UTC).isoformat()
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO application_drafts (opportunity_id, subject, body, source, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(opportunity_id) DO UPDATE SET subject = excluded.subject, "
+            "body = excluded.body, source = excluded.source, updated_at = excluded.updated_at",
+            (opportunity_id, subject, body, source, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM application_drafts WHERE opportunity_id = ?", (opportunity_id,)
+        ).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def list_application_drafts(opportunity_id: int | None = None) -> list[dict]:
+    with connect() as conn:
+        if opportunity_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM application_drafts WHERE opportunity_id = ? ORDER BY id DESC",
+                (opportunity_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM application_drafts ORDER BY id DESC"
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_application_draft(draft_id: int) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM application_drafts WHERE id = ?", (draft_id,)
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def update_application_draft(
+    draft_id: int, subject: str | None = None, body: str | None = None
+) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM application_drafts WHERE id = ?", (draft_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "UPDATE application_drafts SET subject = ?, body = ?, updated_at = ? WHERE id = ?",
+            (
+                subject if subject is not None else row["subject"],
+                body if body is not None else row["body"],
+                datetime.now(UTC).isoformat(),
+                draft_id,
+            ),
+        )
+        updated = conn.execute(
+            "SELECT * FROM application_drafts WHERE id = ?", (draft_id,)
+        ).fetchone()
+    return dict(updated) if updated is not None else None
+
+
+def delete_application_draft(draft_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute("DELETE FROM application_drafts WHERE id = ?", (draft_id,))
+    return cur.rowcount > 0
 
 
 def log_event(event_type: str, event_data: dict) -> None:

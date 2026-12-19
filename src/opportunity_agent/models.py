@@ -170,3 +170,31 @@ class DraftResult(BaseModel):
     subject: str
     draft: str
     source: Literal["llm", "template"]
+    # Set when the generated draft was saved (see /applications/drafts).
+    id: int | None = None
+
+
+class ApplicationDraftIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    opportunity_id: int = Field(ge=1)
+    subject: str = Field(default="", max_length=300)
+    body: str = Field(default="", max_length=20_000)
+    source: Literal["llm", "template", "manual"] = "manual"
+
+
+class ApplicationDraftUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject: str | None = Field(default=None, max_length=300)
+    body: str | None = Field(default=None, max_length=20_000)
+
+
+class ApplicationDraft(BaseModel):
+    id: int
+    opportunity_id: int
+    subject: str = ""
+    body: str = ""
+    source: str = "manual"
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime | None = None

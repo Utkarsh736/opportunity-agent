@@ -144,6 +144,22 @@ class FetchContext:
 ProviderContext = FetchContext
 
 
+@dataclass(frozen=True)
+class FetchResult:
+    """Outcome of fetching one source board.
+
+    ``complete`` means the snapshot is a faithful picture of the whole board:
+    every row the provider returned was parsed. When any row was rejected the
+    snapshot is *inconclusive* — callers must not treat absent listings as
+    closed based on it.
+    """
+
+    jobs: list[Job]
+    complete: bool = True
+    rejected_rows: int = 0
+    rows_seen: int = 0
+
+
 def coerce_entry(entry: SourceEntry | Mapping[str, Any]) -> SourceEntry:
     if isinstance(entry, SourceEntry):
         return entry
@@ -326,3 +342,15 @@ class Provider(ABC):
         ctx: FetchContext | None = None,
     ) -> list[Job]:
         """Fetch and normalize jobs from a source, filtering malformed rows."""
+
+    async def fetch_snapshot(
+        self,
+        entry: SourceEntry,
+        ctx: FetchContext | None = None,
+    ) -> FetchResult:
+        """Fetch with snapshot accounting. Providers that skip malformed rows
+        should override this to report ``complete=False`` and the rejected
+        count; the default assumes ``fetch`` already accounted for every row.
+        """
+        jobs = await self.fetch(entry, ctx)
+        return FetchResult(jobs=jobs, complete=True, rejected_rows=0, rows_seen=len(jobs))

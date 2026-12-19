@@ -274,11 +274,24 @@ async def _discover(sources: list[WorkflowSource]) -> list[dict[str, Any]]:
             )
             provider = registry.resolve(entry)
             provider_name = provider.id
-            jobs = await provider.fetch(entry)
-            fetched = [job.to_opportunity() for job in jobs]
-            close_source = fetched[0].source if fetched else f"{provider.id}:{entry.board_slug}"
+            snapshot = await registry.fetch_snapshot(entry)
+            fetched = [job.to_opportunity() for job in snapshot.jobs]
+            # Only a complete snapshot may close listings absent from the board;
+            # a partial parse (rejected rows) is inconclusive.
+            close_source = (
+                (fetched[0].source if fetched else f"{provider.id}:{entry.board_slug}")
+                if snapshot.complete
+                else None
+            )
             counts = _persist_items(fetched, close_source)
-            source_results.append({"provider": provider_name, "fetched": len(fetched), **counts})
+            source_results.append({
+                "provider": provider_name,
+                "fetched": len(fetched),
+                "rows_seen": snapshot.rows_seen,
+                "rejected_rows": snapshot.rejected_rows,
+                "snapshot_complete": snapshot.complete,
+                **counts,
+            })
         except ProviderInputError:
             source_results.append({"provider": provider_name, "error": "invalid_provider_input"})
         except SafeHTTPError as exc:
@@ -486,21 +499,30 @@ def create_app() -> FastAPI:
         )
         try:
             provider = registry.resolve(entry)
-            jobs = await provider.fetch(entry)
+            snapshot = await registry.fetch_snapshot(entry)
         except ProviderInputError as exc:
             raise HTTPException(422, str(exc)) from exc
         except SafeHTTPError as exc:
             raise HTTPException(502, f"Source fetch failed ({exc.code})") from exc
         except Exception as exc:
             raise HTTPException(502, "Source fetch failed") from exc
-        items = [job.to_opportunity() for job in jobs]
-        close_source = items[0].source if items else f"{provider.id}:{entry.board_slug}"
-        counts = _persist_items(items, close_source)
-        db.log_event(
-            "ingestion_completed",
-            {"provider": provider.id, "fetched": len(items), **counts},
+        items = [job.to_opportunity() for job in snapshot.jobs]
+        close_source = (
+            (items[0].source if items else f"{provider.id}:{entry.board_slug}")
+            if snapshot.complete
+            else None
         )
-        return {"provider": provider.id, "fetched": len(items), **counts}
+        counts = _persist_items(items, close_source)
+        result = {
+            "provider": provider.id,
+            "fetched": len(items),
+            "rows_seen": snapshot.rows_seen,
+            "rejected_rows": snapshot.rejected_rows,
+            "snapshot_complete": snapshot.complete,
+            **counts,
+        }
+        db.log_event("ingestion_completed", result)
+        return result
 
     @application.get("/profile")
     def get_profile() -> dict[str, Any]:

@@ -7,6 +7,7 @@ from typing import Any
 from ..http.providers import PROVIDER_HOST_PATTERNS, lever_url
 from .base import (
     FetchContext,
+    FetchResult,
     Job,
     ListingIdentity,
     Provider,
@@ -157,6 +158,13 @@ class LeverProvider(Provider):
         entry: SourceEntry,
         ctx: FetchContext | None = None,
     ) -> list[Job]:
+        return (await self.fetch_snapshot(entry, ctx)).jobs
+
+    async def fetch_snapshot(
+        self,
+        entry: SourceEntry,
+        ctx: FetchContext | None = None,
+    ) -> FetchResult:
         normalized = coerce_entry(entry)
         context = ctx or FetchContext()
         api_url = lever_url(normalized.board_slug)
@@ -179,4 +187,10 @@ class LeverProvider(Provider):
                 job = None
             if job is not None:
                 jobs.append(job)
-        return jobs
+        rejected = len(payload) - len(jobs)
+        return FetchResult(
+            jobs=jobs,
+            complete=rejected == 0,
+            rejected_rows=rejected,
+            rows_seen=len(payload),
+        )

@@ -98,7 +98,8 @@ def test_discovery_run_uses_stored_sources(client, monkeypatch):
     assert response.status_code == 200
     body = response.json()
     assert body["sources"] == [
-        {"provider": "fake", "fetched": 1, "created": 1, "updated": 0, "closed": 0}
+        {"provider": "fake", "fetched": 1, "rows_seen": 1, "rejected_rows": 0,
+         "snapshot_complete": True, "created": 1, "updated": 0, "closed": 0}
     ]
     assert body["ranked_count"] == 1
     assert body["results"][0]["opportunity"]["company"] == "Acme"

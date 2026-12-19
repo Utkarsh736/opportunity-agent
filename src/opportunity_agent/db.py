@@ -117,6 +117,30 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     return obj
 
 
+# Observation metadata that changes on every fetch and must never, by itself,
+# make a listing look "updated". Sighting time lives in last_seen_at instead.
+_VOLATILE_SOURCE_METADATA_KEYS = frozenset({"fetched_at"})
+
+
+def _meaningful_source_metadata(metadata: object) -> dict:
+    """Source metadata with volatile observation keys stripped."""
+    if not isinstance(metadata, dict):
+        return {}
+    return {k: v for k, v in metadata.items() if k not in _VOLATILE_SOURCE_METADATA_KEYS}
+
+
+def _values_differ(column: str, existing: object, new: object) -> bool:
+    if column == "source_metadata":
+        # Normalize both sides (strip volatile keys, canonical key order) so
+        # rows stored before this split do not spuriously differ forever.
+        existing_norm = json.dumps(
+            _meaningful_source_metadata(_json_load(existing, {})), sort_keys=True
+        )
+        new_norm = json.dumps(_meaningful_source_metadata(_json_load(new, {})), sort_keys=True)
+        return existing_norm != new_norm
+    return (existing or "") != (new or "")
+
+
 def _mutable_values(item: OpportunityIn) -> dict[str, object]:
     return {
         "title": item.title,
@@ -139,7 +163,9 @@ def _mutable_values(item: OpportunityIn) -> dict[str, object]:
             json.dumps(item.listing_identity.model_dump()) if item.listing_identity else None
         ),
         "requisition_id": item.requisition_id,
-        "source_metadata": json.dumps(item.source_metadata),
+        "source_metadata": json.dumps(
+            _meaningful_source_metadata(item.source_metadata), sort_keys=True
+        ),
     }
 
 
@@ -167,16 +193,24 @@ def upsert_opportunity_detailed(item: OpportunityIn) -> tuple[int, str]:
             return int(cur.lastrowid), "created"
         existing_dict = dict(existing)
         changed = any(
-            (existing_dict.get(col) or "") != (values[col] or "") for col in _MUTABLE_COLUMNS
+            _values_differ(col, existing_dict.get(col), values[col]) for col in _MUTABLE_COLUMNS
         )
         reopened = existing_dict.get("status") != "active"
+        opportunity_id = int(existing_dict["id"])
+        if not changed and not reopened:
+            # Identical sighting: only the observation time moves.
+            conn.execute(
+                "UPDATE opportunities SET last_seen_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (opportunity_id,),
+            )
+            return opportunity_id, "unchanged"
         assignments = ",".join(f"{col} = ?" for col in _MUTABLE_COLUMNS)
         conn.execute(
             f"UPDATE opportunities SET {assignments}, status = 'active', closed_at = NULL, "
             "last_seen_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
-            (*(values[c] for c in _MUTABLE_COLUMNS), int(existing_dict["id"])),
+            (*(values[c] for c in _MUTABLE_COLUMNS), opportunity_id),
         )
-        return int(existing_dict["id"]), "updated" if (changed or reopened) else "unchanged"
+        return opportunity_id, "updated"
 
 
 def upsert_opportunity(item: OpportunityIn) -> int | None:
@@ -338,6 +372,23 @@ def delete_application(application_id: int) -> bool:
     with connect() as conn:
         cur = conn.execute("DELETE FROM applications WHERE id = ?", (application_id,))
     return cur.rowcount > 0
+
+
+def get_latest_event(event_types: list[str]) -> dict | None:
+    """Most recent event of the given types, with its payload decoded."""
+    if not event_types:
+        return None
+    placeholders = ",".join("?" for _ in event_types)
+    with connect() as conn:
+        row = conn.execute(
+            f"SELECT * FROM events WHERE event_type IN ({placeholders}) ORDER BY id DESC LIMIT 1",
+            tuple(event_types),
+        ).fetchone()
+    if row is None:
+        return None
+    obj = dict(row)
+    obj["event_data"] = _json_load(obj.get("event_data"), {})
+    return obj
 
 
 def log_event(event_type: str, event_data: dict) -> None:

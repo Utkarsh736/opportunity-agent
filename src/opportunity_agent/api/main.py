@@ -274,11 +274,24 @@ async def _discover(sources: list[WorkflowSource]) -> list[dict[str, Any]]:
             )
             provider = registry.resolve(entry)
             provider_name = provider.id
-            jobs = await provider.fetch(entry)
-            fetched = [job.to_opportunity() for job in jobs]
-            close_source = fetched[0].source if fetched else f"{provider.id}:{entry.board_slug}"
+            snapshot = await registry.fetch_snapshot(entry)
+            fetched = [job.to_opportunity() for job in snapshot.jobs]
+            # Only a complete snapshot may close listings absent from the board;
+            # a partial parse (rejected rows) is inconclusive.
+            close_source = (
+                (fetched[0].source if fetched else f"{provider.id}:{entry.board_slug}")
+                if snapshot.complete
+                else None
+            )
             counts = _persist_items(fetched, close_source)
-            source_results.append({"provider": provider_name, "fetched": len(fetched), **counts})
+            source_results.append({
+                "provider": provider_name,
+                "fetched": len(fetched),
+                "rows_seen": snapshot.rows_seen,
+                "rejected_rows": snapshot.rejected_rows,
+                "snapshot_complete": snapshot.complete,
+                **counts,
+            })
         except ProviderInputError:
             source_results.append({"provider": provider_name, "error": "invalid_provider_input"})
         except SafeHTTPError as exc:
@@ -306,10 +319,32 @@ def _ranked_rows(profile: ResumeProfile, limit: int) -> list[dict[str, Any]]:
     return results
 
 
+# One lock per event loop serializing pipeline runs, so a manual discovery
+# requested while a scheduled pass is running queues instead of racing it
+# (double fetch + SQLite write contention).
+_PIPELINE_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _pipeline_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _PIPELINE_LOCKS.get(id(loop))
+    if lock is None:
+        lock = asyncio.Lock()
+        _PIPELINE_LOCKS[id(loop)] = lock
+    return lock
+
+
 async def _run_pipeline(
     profile: ResumeProfile, sources: list[WorkflowSource], limit: int, explain_top_n: int
 ) -> dict[str, Any]:
     """Discovery -> guardrails/dedup/lifecycle -> rank -> optional explanations."""
+    async with _pipeline_lock():
+        return await _run_pipeline_locked(profile, sources, limit, explain_top_n)
+
+
+async def _run_pipeline_locked(
+    profile: ResumeProfile, sources: list[WorkflowSource], limit: int, explain_top_n: int
+) -> dict[str, Any]:
     source_results = await _discover(sources)
     ranked = _ranked_rows(profile, limit)
     explanations = 0
@@ -337,13 +372,13 @@ async def _run_pipeline(
     }
 
 
-async def _discovery_once() -> dict[str, Any] | None:
+async def _discovery_once(limit: int = 100, explain_top_n: int = 0) -> dict[str, Any] | None:
     """One recurring-discovery pass over the stored profile, if one exists."""
     stored = db.get_search_profile()
     if stored is None:
         return None
     profile, sources = _resolve_profile_sources(None, None)
-    return await _run_pipeline(profile, sources, limit=100, explain_top_n=0)
+    return await _run_pipeline(profile, sources, limit=limit, explain_top_n=explain_top_n)
 
 
 async def _discovery_loop(interval_seconds: int) -> None:
@@ -486,21 +521,30 @@ def create_app() -> FastAPI:
         )
         try:
             provider = registry.resolve(entry)
-            jobs = await provider.fetch(entry)
+            snapshot = await registry.fetch_snapshot(entry)
         except ProviderInputError as exc:
             raise HTTPException(422, str(exc)) from exc
         except SafeHTTPError as exc:
             raise HTTPException(502, f"Source fetch failed ({exc.code})") from exc
         except Exception as exc:
             raise HTTPException(502, "Source fetch failed") from exc
-        items = [job.to_opportunity() for job in jobs]
-        close_source = items[0].source if items else f"{provider.id}:{entry.board_slug}"
-        counts = _persist_items(items, close_source)
-        db.log_event(
-            "ingestion_completed",
-            {"provider": provider.id, "fetched": len(items), **counts},
+        items = [job.to_opportunity() for job in snapshot.jobs]
+        close_source = (
+            (items[0].source if items else f"{provider.id}:{entry.board_slug}")
+            if snapshot.complete
+            else None
         )
-        return {"provider": provider.id, "fetched": len(items), **counts}
+        counts = _persist_items(items, close_source)
+        result = {
+            "provider": provider.id,
+            "fetched": len(items),
+            "rows_seen": snapshot.rows_seen,
+            "rejected_rows": snapshot.rejected_rows,
+            "snapshot_complete": snapshot.complete,
+            **counts,
+        }
+        db.log_event("ingestion_completed", result)
+        return result
 
     @application.get("/profile")
     def get_profile() -> dict[str, Any]:
@@ -536,6 +580,18 @@ def create_app() -> FastAPI:
         """Run one discovery pass; omitted fields come from the stored profile."""
         profile, sources = _resolve_profile_sources(req.profile, req.sources)
         return await _run_pipeline(profile, sources, req.limit, req.explain_top_n)
+
+    @application.get("/discovery/status")
+    def discovery_status() -> dict[str, Any]:
+        stored = db.get_search_profile()
+        return {
+            "scheduler_enabled": settings.discovery_interval_seconds > 0,
+            "scheduler_interval_seconds": settings.discovery_interval_seconds,
+            "stored_profile": stored is not None,
+            "stored_sources": len(stored["sources"]) if stored else 0,
+            "last_successful_run": db.get_latest_event(["workflow_completed"]),
+            "last_failed_run": db.get_latest_event(["discovery_failed"]),
+        }
 
     @application.post("/applications", response_model=Application)
     def add_application(req: ApplicationIn) -> dict[str, Any]:

@@ -7,6 +7,7 @@ from typing import Any
 
 from .base import (
     FetchContext,
+    FetchResult,
     Job,
     Provider,
     SourceEntry,
@@ -79,3 +80,12 @@ class ProviderRegistry:
         normalized = coerce_entry(entry)
         provider = self.resolve(normalized)
         return await provider.fetch(normalized, ctx or FetchContext())
+
+    async def fetch_snapshot(
+        self,
+        entry: SourceEntry | Mapping[str, Any],
+        ctx: FetchContext | None = None,
+    ) -> FetchResult:
+        normalized = coerce_entry(entry)
+        provider = self.resolve(normalized)
+        return await provider.fetch_snapshot(normalized, ctx or FetchContext())

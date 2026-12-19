@@ -17,6 +17,9 @@ dependencies = [
   "requests==2.34.2",
 ]
 
+[project.scripts]
+opportunity-agent = "opportunity_agent.cli:main"
+
 [project.optional-dependencies]
 eval = ["ragas==0.3.2", "datasets==3.6.0"]
 test = [

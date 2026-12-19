@@ -7,6 +7,7 @@ from typing import Any
 
 from .base import (
     FetchContext,
+    FetchResult,
     Job,
     ListingIdentity,
     Provider,
@@ -47,6 +48,7 @@ async def fetch_jobs(
 
 __all__ = [
     "FetchContext",
+    "FetchResult",
     "GreenhouseProvider",
     "Job",
     "LeverProvider",

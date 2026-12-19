@@ -58,7 +58,7 @@ def init_db() -> None:
           language TEXT, listing_identity TEXT, requisition_id TEXT,
           source_metadata TEXT NOT NULL DEFAULT '{}',
           status TEXT NOT NULL DEFAULT 'active', updated_at TEXT, last_seen_at TEXT,
-          closed_at TEXT
+          closed_at TEXT, user_state TEXT
         );
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY, event_type TEXT NOT NULL, event_data TEXT NOT NULL,
@@ -80,6 +80,13 @@ def init_db() -> None:
           applied_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           updated_at TEXT
         );
+        CREATE TABLE IF NOT EXISTS application_drafts (
+          id INTEGER PRIMARY KEY,
+          opportunity_id INTEGER NOT NULL UNIQUE REFERENCES opportunities(id),
+          subject TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+          source TEXT NOT NULL DEFAULT 'manual',
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT
+        );
         """)
         _ensure_column(conn, "opportunities", "raw_description", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "opportunities", "integrity_findings", "TEXT NOT NULL DEFAULT '[]'")
@@ -95,6 +102,7 @@ def init_db() -> None:
         _ensure_column(conn, "opportunities", "updated_at", "TEXT")
         _ensure_column(conn, "opportunities", "last_seen_at", "TEXT")
         _ensure_column(conn, "opportunities", "closed_at", "TEXT")
+        _ensure_column(conn, "opportunities", "user_state", "TEXT")
 
 
 # Columns an update may overwrite when a known URL is fetched again.
@@ -114,6 +122,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     obj["listing_identity"] = _json_load(obj.get("listing_identity"), None)
     obj["source_metadata"] = _json_load(obj.get("source_metadata"), {})
     obj.setdefault("status", "active")
+    obj.setdefault("user_state", None)
     return obj
 
 
@@ -219,18 +228,41 @@ def upsert_opportunity(item: OpportunityIn) -> int | None:
     return opportunity_id
 
 
-def list_opportunities(limit: int = 200, status: str | None = None) -> list[dict]:
+def list_opportunities(
+    limit: int = 200,
+    status: str | None = None,
+    user_state: str | None = None,
+    offset: int = 0,
+) -> list[dict]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if user_state:
+        clauses.append("user_state = ?")
+        params.append(user_state)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with connect() as conn:
-        if status:
-            rows = conn.execute(
-                "SELECT * FROM opportunities WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-                (status, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM opportunities ORDER BY created_at DESC LIMIT ?", (limit,)
-            ).fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM opportunities {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
     return [_row_to_dict(row) for row in rows]
+
+
+def set_opportunity_mark(opportunity_id: int, state: str | None) -> dict | None:
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE opportunities SET user_state = ? WHERE id = ?",
+            (state, opportunity_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT * FROM opportunities WHERE id = ?", (opportunity_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row is not None else None
 
 
 def get_opportunity(opportunity_id: int) -> dict | None:
@@ -389,6 +421,96 @@ def get_latest_event(event_types: list[str]) -> dict | None:
     obj = dict(row)
     obj["event_data"] = _json_load(obj.get("event_data"), {})
     return obj
+
+
+def upsert_application_draft(
+    opportunity_id: int, subject: str, body: str, source: str
+) -> dict:
+    """Save the (single, editable) draft for an opportunity."""
+    now = datetime.now(UTC).isoformat()
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO application_drafts (opportunity_id, subject, body, source, updated_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(opportunity_id) DO UPDATE SET subject = excluded.subject, "
+            "body = excluded.body, source = excluded.source, updated_at = excluded.updated_at",
+            (opportunity_id, subject, body, source, now),
+        )
+        row = conn.execute(
+            "SELECT * FROM application_drafts WHERE opportunity_id = ?", (opportunity_id,)
+        ).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def list_application_drafts(opportunity_id: int | None = None) -> list[dict]:
+    with connect() as conn:
+        if opportunity_id is not None:
+            rows = conn.execute(
+                "SELECT * FROM application_drafts WHERE opportunity_id = ? ORDER BY id DESC",
+                (opportunity_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM application_drafts ORDER BY id DESC"
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_application_draft(draft_id: int) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM application_drafts WHERE id = ?", (draft_id,)
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def update_application_draft(
+    draft_id: int, subject: str | None = None, body: str | None = None
+) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM application_drafts WHERE id = ?", (draft_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "UPDATE application_drafts SET subject = ?, body = ?, updated_at = ? WHERE id = ?",
+            (
+                subject if subject is not None else row["subject"],
+                body if body is not None else row["body"],
+                datetime.now(UTC).isoformat(),
+                draft_id,
+            ),
+        )
+        updated = conn.execute(
+            "SELECT * FROM application_drafts WHERE id = ?", (draft_id,)
+        ).fetchone()
+    return dict(updated) if updated is not None else None
+
+
+def delete_application_draft(draft_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute("DELETE FROM application_drafts WHERE id = ?", (draft_id,))
+    return cur.rowcount > 0
+
+
+def get_events(event_types: list[str], limit: int = 50) -> list[dict]:
+    """Recent events of the given types, newest first, payloads decoded."""
+    if not event_types:
+        return []
+    placeholders = ",".join("?" for _ in event_types)
+    with connect() as conn:
+        rows = conn.execute(
+            f"SELECT * FROM events WHERE event_type IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+            (*event_types, limit),
+        ).fetchall()
+    results = []
+    for row in rows:
+        obj = dict(row)
+        obj["event_data"] = _json_load(obj.get("event_data"), {})
+        results.append(obj)
+    return results
 
 
 def log_event(event_type: str, event_data: dict) -> None:

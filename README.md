@@ -101,3 +101,15 @@ Discovery reliability notes:
 - **Scheduler:** the background loop lives inside the API process, so the API must be running; its first pass happens one interval after startup. Restarting the API loses nothing (profile, sources, and listings persist in SQLite) and the loop simply resumes. A failing source never blocks the others, and a failed pass is retried on the next tick. Concurrent manual and scheduled runs are serialized — a manual run requested mid-pass queues behind it instead of racing it.
 - **Visibility:** `GET /discovery/status` reports whether the scheduler is enabled, how many sources are stored, and the last successful/failed run from the event log.
 - **CLI:** `opportunity-agent discover` (or `uv run opportunity-agent discover`) runs one pass over the stored profile and prints a JSON summary, exiting `2` if no profile is saved yet — handy with cron/systemd timers when the API isn't running.
+
+## Daily use (P1)
+
+The UI is the whole workflow; no curl required:
+
+- **Onboarding:** with no saved profile, example profiles (ML Engineer / Freelance Data Scientist) can be loaded into the sidebar in one click, then edited and saved.
+- **Sources:** manage discovery sources in the sidebar (add/remove board entries); they persist with the profile. `GET /discovery/history` lists recent runs with per-source fetch counts.
+- **Results:** ranked/discovered rows persist in the UI session across interactions, with search text, opportunity-type, and minimum-score filters plus pagination. `POST /rank` also accepts `min_score`/`opportunity_type`, and `GET /opportunities` supports `limit`/`offset`.
+- **Triage:** shortlist or dismiss any listing (`PATCH /opportunities/{id}/mark`); dismissed listings leave rankings, shortlisted ones are listed in the Shortlist section and counted in the digest.
+- **Drafts:** generating a draft saves it; drafts are editable in place (subject/body) and re-savable via `GET`/`PATCH /applications/drafts`, or regenerated on demand.
+- **Pipeline:** application statuses and notes are editable inline in the Application pipeline section (`PATCH /applications/{id}`).
+- **Digest:** `GET /digest` (and the UI's "Today's digest") summarizes new listings from the last 24h, shortlist count, top matches for the stored profile, pipeline counts by status, and the last successful discovery.

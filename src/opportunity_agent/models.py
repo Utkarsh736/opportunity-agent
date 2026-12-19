@@ -100,6 +100,8 @@ class Opportunity(OpportunityIn):
     last_seen_at: datetime | None = None
     closed_at: datetime | None = None
     status: str = Field(default="active", max_length=32)
+    # User triage mark: "shortlisted", "dismissed", or None (unmarked).
+    user_state: str | None = Field(default=None, max_length=32)
 
 
 class MatchResult(BaseModel):
@@ -148,6 +150,13 @@ class Application(BaseModel):
     updated_at: datetime | None = None
 
 
+class OpportunityMarkUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Explicit null clears the mark.
+    state: Literal["shortlisted", "dismissed"] | None = None
+
+
 class DraftRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -161,3 +170,31 @@ class DraftResult(BaseModel):
     subject: str
     draft: str
     source: Literal["llm", "template"]
+    # Set when the generated draft was saved (see /applications/drafts).
+    id: int | None = None
+
+
+class ApplicationDraftIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    opportunity_id: int = Field(ge=1)
+    subject: str = Field(default="", max_length=300)
+    body: str = Field(default="", max_length=20_000)
+    source: Literal["llm", "template", "manual"] = "manual"
+
+
+class ApplicationDraftUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject: str | None = Field(default=None, max_length=300)
+    body: str | None = Field(default=None, max_length=20_000)
+
+
+class ApplicationDraft(BaseModel):
+    id: int
+    opportunity_id: int
+    subject: str = ""
+    body: str = ""
+    source: str = "manual"
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime | None = None

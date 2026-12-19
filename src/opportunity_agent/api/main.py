@@ -6,6 +6,7 @@ import secrets
 import time
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -25,6 +26,9 @@ from ..http.providers import ProviderInputError
 from ..matching.ranker import rank
 from ..models import (
     Application,
+    ApplicationDraft,
+    ApplicationDraftIn,
+    ApplicationDraftUpdate,
     ApplicationIn,
     ApplicationStatus,
     ApplicationUpdate,
@@ -32,6 +36,7 @@ from ..models import (
     DraftResult,
     Opportunity,
     OpportunityIn,
+    OpportunityMarkUpdate,
     RankedOpportunity,
     ResumeProfile,
 )
@@ -301,16 +306,27 @@ async def _discover(sources: list[WorkflowSource]) -> list[dict[str, Any]]:
     return source_results
 
 
-def _ranked_rows(profile: ResumeProfile, limit: int) -> list[dict[str, Any]]:
+def _ranked_rows(
+    profile: ResumeProfile,
+    limit: int,
+    min_score: float | None = None,
+    opportunity_type: str | None = None,
+) -> list[dict[str, Any]]:
     started = time.perf_counter()
     results = []
     # Rank every active listing first; ``limit`` applies to the ranked
     # output, not to retrieval, so older relevant rows are not cut unseen.
     for row in db.list_opportunities(_RANK_SCAN_LIMIT, status="active"):
+        if row.get("user_state") == "dismissed":
+            continue
         if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
+            continue
+        if opportunity_type and row["opportunity_type"] != opportunity_type:
             continue
         opportunity = Opportunity(**row)
         result = rank(profile, opportunity)
+        if min_score is not None and result.score < min_score:
+            continue
         results.append(RankedOpportunity(opportunity=opportunity, match=result).model_dump(mode="json"))
     results.sort(key=lambda x: x["match"]["score"], reverse=True)
     results = results[:limit]
@@ -361,7 +377,12 @@ async def _run_pipeline_locked(
             row["llm_explanation"] = None
     db.log_event(
         "workflow_completed",
-        {"sources": len(sources), "ranked": len(ranked), "explanations": explanations},
+        {
+            "sources": len(sources),
+            "ranked": len(ranked),
+            "explanations": explanations,
+            "source_results": source_results,
+        },
     )
     return {
         "workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],
@@ -495,8 +516,10 @@ def create_app() -> FastAPI:
         limit: int = Query(default=100, ge=1, le=500),
         opportunity_type: str | None = Query(default=None, max_length=50),
         status: OpportunityStatus | None = Query(default=None),  # noqa: B008
+        user_state: Literal["shortlisted", "dismissed"] | None = Query(default=None),
+        offset: int = Query(default=0, ge=0, le=100_000),
     ) -> list[dict[str, Any]]:
-        rows = db.list_opportunities(limit, status=status)
+        rows = db.list_opportunities(limit, status=status, user_state=user_state, offset=offset)
         if opportunity_type:
             rows = [row for row in rows if row["opportunity_type"] == opportunity_type]
         return rows
@@ -509,6 +532,16 @@ def create_app() -> FastAPI:
         if updated is None:
             raise HTTPException(404, "Opportunity not found")
         db.log_event("opportunity_status_changed", {"id": opportunity_id, "status": req.status})
+        return updated
+
+    @application.patch("/opportunities/{opportunity_id}/mark")
+    def mark_opportunity(
+        opportunity_id: int, req: OpportunityMarkUpdate
+    ) -> dict[str, Any]:
+        updated = db.set_opportunity_mark(opportunity_id, req.state)
+        if updated is None:
+            raise HTTPException(404, "Opportunity not found")
+        db.log_event("opportunity_marked", {"id": opportunity_id, "state": req.state})
         return updated
 
     @application.post("/ingest")
@@ -566,8 +599,10 @@ def create_app() -> FastAPI:
     def rank_opportunities(
         profile: ResumeProfile,
         limit: int = Query(default=100, ge=1, le=500),
+        min_score: float | None = Query(default=None, ge=0.0, le=1.0),
+        opportunity_type: str | None = Query(default=None, max_length=50),
     ) -> list[dict[str, Any]]:
-        return _ranked_rows(profile, limit)
+        return _ranked_rows(profile, limit, min_score=min_score, opportunity_type=opportunity_type)
 
     @application.post("/workflow/run")
     async def run_workflow(req: WorkflowRequest) -> dict[str, Any]:
@@ -591,6 +626,72 @@ def create_app() -> FastAPI:
             "stored_sources": len(stored["sources"]) if stored else 0,
             "last_successful_run": db.get_latest_event(["workflow_completed"]),
             "last_failed_run": db.get_latest_event(["discovery_failed"]),
+        }
+
+    @application.get("/discovery/history")
+    def discovery_history(
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> list[dict[str, Any]]:
+        return db.get_events(["workflow_completed", "discovery_failed"], limit=limit)
+
+    @application.get("/digest")
+    def daily_digest() -> dict[str, Any]:
+        now = datetime.now(UTC)
+        since = now - timedelta(hours=24)
+
+        def _parsed(value: object) -> datetime | None:
+            if isinstance(value, datetime):
+                return value if value.tzinfo else value.replace(tzinfo=UTC)
+            if isinstance(value, str) and value:
+                try:
+                    parsed = datetime.fromisoformat(value)
+                except ValueError:
+                    return None
+                return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+            return None
+
+        active = db.list_opportunities(1000, status="active")
+        new_listings = [
+            {
+                "id": row["id"], "title": row["title"], "company": row["company"],
+                "url": row["url"], "created_at": row["created_at"],
+            }
+            for row in active
+            if (created := _parsed(row.get("created_at"))) is not None and created >= since
+        ][:20]
+        applications_by_status: dict[str, int] = {}
+        for application in db.list_applications():
+            applications_by_status[application["status"]] = (
+                applications_by_status.get(application["status"], 0) + 1
+            )
+        top_matches: list[dict[str, Any]] = []
+        stored = db.get_search_profile()
+        if stored is not None:
+            profile = ResumeProfile.model_validate(stored["profile"])
+            scored = []
+            for row in active:
+                if row.get("user_state") == "dismissed":
+                    continue
+                if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
+                    continue
+                opportunity = Opportunity(**row)
+                scored.append((rank(profile, opportunity).score, opportunity))
+            scored.sort(key=lambda item: item[0], reverse=True)
+            top_matches = [
+                {
+                    "opportunity_id": opp.id, "title": opp.title,
+                    "company": opp.company, "score": score,
+                }
+                for score, opp in scored[:5]
+            ]
+        return {
+            "generated_at": now.isoformat(),
+            "new_listings_24h_count": len(new_listings),
+            "new_listings_24h": new_listings,
+            "shortlisted_count": len(db.list_opportunities(1000, user_state="shortlisted")),
+            "top_matches": top_matches,
+            "applications_by_status": applications_by_status,
+            "last_successful_run": db.get_latest_event(["workflow_completed"]),
         }
 
     @application.post("/applications", response_model=Application)
@@ -636,11 +737,53 @@ def create_app() -> FastAPI:
             )
         opportunity = Opportunity(**row)
         match = rank(profile, opportunity)
-        return await draft_application(
+        result = await draft_application(
             profile.model_dump(mode="json"),
             opportunity.model_dump(mode="json"),
             match.model_dump(mode="json"),
         )
+        saved = db.upsert_application_draft(
+            req.opportunity_id, result.subject, result.draft, result.source
+        )
+        result.id = int(saved["id"])
+        db.log_event("application_draft_generated", {"opportunity_id": req.opportunity_id})
+        return result
+
+    @application.post("/applications/drafts", response_model=ApplicationDraft)
+    def save_draft(req: ApplicationDraftIn) -> dict[str, Any]:
+        if db.get_opportunity(req.opportunity_id) is None:
+            raise HTTPException(404, "Opportunity not found")
+        row = db.upsert_application_draft(req.opportunity_id, req.subject, req.body, req.source)
+        return ApplicationDraft(**row).model_dump(mode="json")
+
+    @application.get("/applications/drafts", response_model=list[ApplicationDraft])
+    def get_drafts(
+        opportunity_id: int | None = Query(default=None, ge=1),
+    ) -> list[dict[str, Any]]:
+        return [
+            ApplicationDraft(**row).model_dump(mode="json")
+            for row in db.list_application_drafts(opportunity_id)
+        ]
+
+    @application.get("/applications/drafts/{draft_id}", response_model=ApplicationDraft)
+    def get_draft(draft_id: int) -> dict[str, Any]:
+        row = db.get_application_draft(draft_id)
+        if row is None:
+            raise HTTPException(404, "Draft not found")
+        return ApplicationDraft(**row).model_dump(mode="json")
+
+    @application.patch("/applications/drafts/{draft_id}", response_model=ApplicationDraft)
+    def update_draft(draft_id: int, req: ApplicationDraftUpdate) -> dict[str, Any]:
+        row = db.update_application_draft(draft_id, subject=req.subject, body=req.body)
+        if row is None:
+            raise HTTPException(404, "Draft not found")
+        return ApplicationDraft(**row).model_dump(mode="json")
+
+    @application.delete("/applications/drafts/{draft_id}")
+    def delete_draft(draft_id: int) -> dict[str, Any]:
+        if not db.delete_application_draft(draft_id):
+            raise HTTPException(404, "Draft not found")
+        return {"status": "deleted", "id": draft_id}
 
     return application
 

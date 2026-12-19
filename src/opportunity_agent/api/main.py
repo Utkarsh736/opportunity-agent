@@ -32,6 +32,7 @@ from ..models import (
     DraftResult,
     Opportunity,
     OpportunityIn,
+    OpportunityMarkUpdate,
     RankedOpportunity,
     ResumeProfile,
 )
@@ -307,6 +308,8 @@ def _ranked_rows(profile: ResumeProfile, limit: int) -> list[dict[str, Any]]:
     # Rank every active listing first; ``limit`` applies to the ranked
     # output, not to retrieval, so older relevant rows are not cut unseen.
     for row in db.list_opportunities(_RANK_SCAN_LIMIT, status="active"):
+        if row.get("user_state") == "dismissed":
+            continue
         if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
             continue
         opportunity = Opportunity(**row)
@@ -495,8 +498,10 @@ def create_app() -> FastAPI:
         limit: int = Query(default=100, ge=1, le=500),
         opportunity_type: str | None = Query(default=None, max_length=50),
         status: OpportunityStatus | None = Query(default=None),  # noqa: B008
+        user_state: Literal["shortlisted", "dismissed"] | None = Query(default=None),
+        offset: int = Query(default=0, ge=0, le=100_000),
     ) -> list[dict[str, Any]]:
-        rows = db.list_opportunities(limit, status=status)
+        rows = db.list_opportunities(limit, status=status, user_state=user_state, offset=offset)
         if opportunity_type:
             rows = [row for row in rows if row["opportunity_type"] == opportunity_type]
         return rows
@@ -509,6 +514,16 @@ def create_app() -> FastAPI:
         if updated is None:
             raise HTTPException(404, "Opportunity not found")
         db.log_event("opportunity_status_changed", {"id": opportunity_id, "status": req.status})
+        return updated
+
+    @application.patch("/opportunities/{opportunity_id}/mark")
+    def mark_opportunity(
+        opportunity_id: int, req: OpportunityMarkUpdate
+    ) -> dict[str, Any]:
+        updated = db.set_opportunity_mark(opportunity_id, req.state)
+        if updated is None:
+            raise HTTPException(404, "Opportunity not found")
+        db.log_event("opportunity_marked", {"id": opportunity_id, "state": req.state})
         return updated
 
     @application.post("/ingest")

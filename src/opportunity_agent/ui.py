@@ -128,12 +128,30 @@ with right:
 st.divider()
 
 
+def _mark(opportunity_id: int, state: str | None) -> None:
+    try:
+        r = requests.patch(f"{API_URL}/opportunities/{opportunity_id}/mark", json={"state": state}, timeout=15)
+        if r.ok:
+            if state == "dismissed":
+                st.session_state["ranked_rows"] = [
+                    row for row in st.session_state.get("ranked_rows", [])
+                    if row["opportunity"]["id"] != opportunity_id
+                ]
+            st.success("Saved." if state else "Mark cleared.")
+        else: st.error(r.text)
+    except requests.RequestException as e: st.error(str(e))
+
+
 def _show_rows(rows: list[dict[str, Any]]) -> None:
     if not rows: st.info("No opportunities yet. Add one or ingest a public board.")
     for row in rows:
         op, match = row["opportunity"], row["match"]
         with st.expander(f"{match['score']:.0%} · {op['title']} — {op['company']} · {op['opportunity_type']}"):
             st.markdown(f"[{op['title']}]({op['url']})")
+            mark_cols = st.columns(3)
+            if mark_cols[0].button("Shortlist", key=f"short_{op['id']}"): _mark(op["id"], "shortlisted")
+            if mark_cols[1].button("Dismiss", key=f"dismiss_{op['id']}"): _mark(op["id"], "dismissed")
+            if mark_cols[2].button("Clear mark", key=f"clear_{op['id']}"): _mark(op["id"], None)
             st.write(match["rationale"])
             st.write("Matched skills:", ", ".join(match["matched_skills"]) or "None detected")
             st.write("Potential gaps:", ", ".join(match["missing_skills"]) or "None listed")
@@ -165,7 +183,8 @@ if st.button("Rank all opportunities", type="primary"):
     try:
         response = requests.post(f"{API_URL}/rank", params={"limit": 500}, json=profile, timeout=60)
         response.raise_for_status()
-        _show_rows(response.json())
+        st.session_state["ranked_rows"] = response.json()
+        st.session_state["results_caption"] = "Ranked opportunities (dismissed listings excluded)"
     except requests.RequestException as e: st.error(f"API unavailable: {e}")
 st.subheader("Application pipeline")
 if st.button("Show pipeline"):
@@ -184,7 +203,16 @@ if st.button("Run discovery now (saved profile + sources)"):
         response = requests.post(f"{API_URL}/discovery/run", json={}, timeout=120)
         response.raise_for_status()
         body = response.json()
-        for source_result in body["sources"]:
-            st.write(source_result)
-        _show_rows(body["results"])
+        st.session_state["discovery_sources"] = body["sources"]
+        st.session_state["ranked_rows"] = body["results"]
+        st.session_state["results_caption"] = "Discovery results (dismissed listings excluded)"
     except requests.RequestException as e: st.error(f"API unavailable: {e}")
+# Results persist in session state so they survive button reruns (marks,
+# pipeline saves, draft edits) instead of vanishing after the fetching click.
+if st.session_state.get("discovery_sources"):
+    for source_result in st.session_state["discovery_sources"]:
+        st.write(source_result)
+if st.session_state.get("ranked_rows") is not None:
+    st.subheader("Results")
+    if st.session_state.get("results_caption"): st.caption(st.session_state["results_caption"])
+    _show_rows(st.session_state["ranked_rows"])

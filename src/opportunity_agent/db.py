@@ -58,7 +58,7 @@ def init_db() -> None:
           language TEXT, listing_identity TEXT, requisition_id TEXT,
           source_metadata TEXT NOT NULL DEFAULT '{}',
           status TEXT NOT NULL DEFAULT 'active', updated_at TEXT, last_seen_at TEXT,
-          closed_at TEXT
+          closed_at TEXT, user_state TEXT
         );
         CREATE TABLE IF NOT EXISTS events (
           id INTEGER PRIMARY KEY, event_type TEXT NOT NULL, event_data TEXT NOT NULL,
@@ -95,6 +95,7 @@ def init_db() -> None:
         _ensure_column(conn, "opportunities", "updated_at", "TEXT")
         _ensure_column(conn, "opportunities", "last_seen_at", "TEXT")
         _ensure_column(conn, "opportunities", "closed_at", "TEXT")
+        _ensure_column(conn, "opportunities", "user_state", "TEXT")
 
 
 # Columns an update may overwrite when a known URL is fetched again.
@@ -114,6 +115,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     obj["listing_identity"] = _json_load(obj.get("listing_identity"), None)
     obj["source_metadata"] = _json_load(obj.get("source_metadata"), {})
     obj.setdefault("status", "active")
+    obj.setdefault("user_state", None)
     return obj
 
 
@@ -219,18 +221,41 @@ def upsert_opportunity(item: OpportunityIn) -> int | None:
     return opportunity_id
 
 
-def list_opportunities(limit: int = 200, status: str | None = None) -> list[dict]:
+def list_opportunities(
+    limit: int = 200,
+    status: str | None = None,
+    user_state: str | None = None,
+    offset: int = 0,
+) -> list[dict]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    if user_state:
+        clauses.append("user_state = ?")
+        params.append(user_state)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with connect() as conn:
-        if status:
-            rows = conn.execute(
-                "SELECT * FROM opportunities WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-                (status, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                "SELECT * FROM opportunities ORDER BY created_at DESC LIMIT ?", (limit,)
-            ).fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM opportunities {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            (*params, limit, offset),
+        ).fetchall()
     return [_row_to_dict(row) for row in rows]
+
+
+def set_opportunity_mark(opportunity_id: int, state: str | None) -> dict | None:
+    with connect() as conn:
+        cur = conn.execute(
+            "UPDATE opportunities SET user_state = ? WHERE id = ?",
+            (state, opportunity_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT * FROM opportunities WHERE id = ?", (opportunity_id,)
+        ).fetchone()
+    return _row_to_dict(row) if row is not None else None
 
 
 def get_opportunity(opportunity_id: int) -> dict | None:

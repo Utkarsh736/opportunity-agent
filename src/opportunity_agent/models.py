@@ -100,6 +100,8 @@ class Opportunity(OpportunityIn):
     last_seen_at: datetime | None = None
     closed_at: datetime | None = None
     status: str = Field(default="active", max_length=32)
+    # User triage mark: "shortlisted", "dismissed", or None (unmarked).
+    user_state: str | None = Field(default=None, max_length=32)
 
 
 class MatchResult(BaseModel):
@@ -146,6 +148,13 @@ class Application(BaseModel):
     applied_at: datetime | None = None
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime | None = None
+
+
+class OpportunityMarkUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Explicit null clears the mark.
+    state: Literal["shortlisted", "dismissed"] | None = None
 
 
 class DraftRequest(BaseModel):

@@ -81,6 +81,32 @@ def test_status_endpoint(client):
     ).status_code == 422
 
 
+def test_fetched_at_only_change_is_not_an_update(client):
+    payload = _item(source_metadata={
+        "provider": "greenhouse", "board_slug": "acme", "fetched_at": "2026-01-01T00:00:00+00:00",
+    }).model_dump(mode="json")
+    assert client.post("/opportunities", json=payload).json()["status"] == "created"
+
+    # Sentinel updated_at proves whether a later sighting rewrites it.
+    with db.connect() as conn:
+        conn.execute("UPDATE opportunities SET updated_at = '2000-01-01T00:00:00+00:00'")
+
+    refetched = {**payload, "source_metadata": {
+        "provider": "greenhouse", "board_slug": "acme", "fetched_at": "2026-06-01T12:00:00+00:00",
+    }}
+    assert client.post("/opportunities", json=refetched).json()["status"] == "duplicate"
+    row = client.get("/opportunities").json()[0]
+    assert row["updated_at"] == "2000-01-01T00:00:00+00:00"
+    assert row["last_seen_at"]  # sighting still recorded
+    assert "fetched_at" not in row["source_metadata"]  # observation != content
+
+    changed = {**refetched, "description": "Rewritten role description"}
+    assert client.post("/opportunities", json=changed).json()["status"] == "updated"
+    row = client.get("/opportunities").json()[0]
+    assert row["updated_at"] != "2000-01-01T00:00:00+00:00"
+    assert row["description"] == "Rewritten role description"
+
+
 def test_manual_source_not_closed_by_other_board(client):
     client.post(
         "/opportunities", json=_item(source="manual").model_dump(mode="json")

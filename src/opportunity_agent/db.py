@@ -2,6 +2,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .config import settings
@@ -71,6 +72,13 @@ def init_db() -> None:
           id INTEGER PRIMARY KEY CHECK (id = 1),
           profile_json TEXT NOT NULL, sources_json TEXT NOT NULL DEFAULT '[]',
           updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS applications (
+          id INTEGER PRIMARY KEY,
+          opportunity_id INTEGER NOT NULL UNIQUE REFERENCES opportunities(id),
+          status TEXT NOT NULL DEFAULT 'saved', notes TEXT NOT NULL DEFAULT '',
+          applied_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          updated_at TEXT
         );
         """)
         _ensure_column(conn, "opportunities", "raw_description", "TEXT NOT NULL DEFAULT ''")
@@ -256,6 +264,80 @@ def save_search_profile(profile: dict, sources: list) -> dict:
     stored = get_search_profile()
     assert stored is not None
     return stored
+
+
+def upsert_application(opportunity_id: int, status: str, notes: str) -> dict:
+    """Create the application row for an opportunity, or update its pipeline state."""
+    with connect() as conn:
+        existing = conn.execute(
+            "SELECT * FROM applications WHERE opportunity_id = ?", (opportunity_id,)
+        ).fetchone()
+        now = datetime.now(UTC).isoformat()
+        if existing is None:
+            cur = conn.execute(
+                "INSERT INTO applications (opportunity_id, status, notes, applied_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (opportunity_id, status, notes, now if status == "applied" else None, now),
+            )
+            assert cur.lastrowid is not None
+            application_id = int(cur.lastrowid)
+        else:
+            application_id = int(existing["id"])
+            applied_at = existing["applied_at"] or (now if status == "applied" else None)
+            conn.execute(
+                "UPDATE applications SET status = ?, notes = ?, applied_at = ?, "
+                "updated_at = ? WHERE id = ?",
+                (status, notes, applied_at, now, application_id),
+            )
+        row = conn.execute(
+            "SELECT * FROM applications WHERE id = ?", (application_id,)
+        ).fetchone()
+    assert row is not None
+    return dict(row)
+
+
+def list_applications(status: str | None = None) -> list[dict]:
+    with connect() as conn:
+        if status:
+            rows = conn.execute(
+                "SELECT * FROM applications WHERE status = ? ORDER BY updated_at DESC, id DESC",
+                (status,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM applications ORDER BY updated_at DESC, id DESC"
+            ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def update_application(
+    application_id: int, status: str | None = None, notes: str | None = None
+) -> dict | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM applications WHERE id = ?", (application_id,)
+        ).fetchone()
+        if row is None:
+            return None
+        new_status = status if status is not None else row["status"]
+        new_notes = notes if notes is not None else row["notes"]
+        now = datetime.now(UTC).isoformat()
+        applied_at = row["applied_at"] or (now if new_status == "applied" else None)
+        conn.execute(
+            "UPDATE applications SET status = ?, notes = ?, applied_at = ?, "
+            "updated_at = ? WHERE id = ?",
+            (new_status, new_notes, applied_at, now, application_id),
+        )
+        updated = conn.execute(
+            "SELECT * FROM applications WHERE id = ?", (application_id,)
+        ).fetchone()
+    return dict(updated) if updated is not None else None
+
+
+def delete_application(application_id: int) -> bool:
+    with connect() as conn:
+        cur = conn.execute("DELETE FROM applications WHERE id = ?", (application_id,))
+    return cur.rowcount > 0
 
 
 def log_event(event_type: str, event_data: dict) -> None:

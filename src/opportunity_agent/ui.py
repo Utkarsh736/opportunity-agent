@@ -139,6 +139,26 @@ def _show_rows(rows: list[dict[str, Any]]) -> None:
             st.write("Potential gaps:", ", ".join(match["missing_skills"]) or "None listed")
             if match["risks"]: st.warning(" · ".join(match["risks"]))
             st.caption(match["recommended_action"])
+            status = st.selectbox(
+                "Pipeline status",
+                ["saved", "applied", "screening", "interview", "offer", "rejected", "withdrawn"],
+                key=f"app_status_{op['id']}",
+            )
+            if st.button("Save to pipeline", key=f"app_save_{op['id']}"):
+                try:
+                    r = requests.post(f"{API_URL}/applications", json={"opportunity_id": op["id"], "status": status}, timeout=15)
+                    if r.ok: st.success("Saved to your pipeline.")
+                    else: st.error(r.text)
+                except requests.RequestException as e: st.error(str(e))
+            if st.button("Draft application", key=f"draft_{op['id']}"):
+                try:
+                    r = requests.post(f"{API_URL}/applications/draft", json={"opportunity_id": op["id"], "profile": profile}, timeout=60)
+                    if r.ok:
+                        body = r.json()
+                        st.caption(f"Draft ({body['source']}): {body['subject']}")
+                        st.text_area("Draft", body["draft"], height=220, key=f"draft_text_{op['id']}")
+                    else: st.error(r.text)
+                except requests.RequestException as e: st.error(str(e))
 
 
 if st.button("Rank all opportunities", type="primary"):
@@ -146,6 +166,18 @@ if st.button("Rank all opportunities", type="primary"):
         response = requests.post(f"{API_URL}/rank", params={"limit": 500}, json=profile, timeout=60)
         response.raise_for_status()
         _show_rows(response.json())
+    except requests.RequestException as e: st.error(f"API unavailable: {e}")
+st.subheader("Application pipeline")
+if st.button("Show pipeline"):
+    try:
+        apps = requests.get(f"{API_URL}/applications", timeout=15).json()
+        opps = {o["id"]: o for o in requests.get(f"{API_URL}/opportunities", timeout=15).json()}
+        if not apps: st.info("No applications tracked yet. Rank opportunities and save one to the pipeline.")
+        for app in apps:
+            opp = opps.get(app["opportunity_id"], {})
+            label = f"{opp.get('title', 'Opportunity')} — {opp.get('company', '')}".strip(" —")
+            st.write(f"**{app['status']}** · {label}" + (f" · applied {app['applied_at']}" if app.get("applied_at") else ""))
+            if app.get("notes"): st.caption(app["notes"])
     except requests.RequestException as e: st.error(f"API unavailable: {e}")
 if st.button("Run discovery now (saved profile + sources)"):
     try:

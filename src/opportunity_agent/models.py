@@ -1,5 +1,5 @@
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
 
@@ -116,3 +116,48 @@ class MatchResult(BaseModel):
 class RankedOpportunity(BaseModel):
     opportunity: Opportunity
     match: MatchResult
+
+
+ApplicationStatus = Literal[
+    "saved", "applied", "screening", "interview", "offer", "rejected", "withdrawn"
+]
+
+
+class ApplicationIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    opportunity_id: int = Field(ge=1)
+    status: ApplicationStatus = "saved"
+    notes: str = Field(default="", max_length=5000)
+
+
+class ApplicationUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: ApplicationStatus | None = None
+    notes: str | None = Field(default=None, max_length=5000)
+
+
+class Application(BaseModel):
+    id: int
+    opportunity_id: int
+    status: str
+    notes: str = ""
+    applied_at: datetime | None = None
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime | None = None
+
+
+class DraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    opportunity_id: int = Field(ge=1)
+    # Omit to draft from the stored search profile.
+    profile: ResumeProfile | None = None
+
+
+class DraftResult(BaseModel):
+    opportunity_id: int
+    subject: str
+    draft: str
+    source: Literal["llm", "template"]

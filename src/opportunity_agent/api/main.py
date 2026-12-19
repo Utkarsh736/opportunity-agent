@@ -17,13 +17,24 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .. import db
-from ..agents.llm import explain_match
+from ..agents.llm import draft_application, explain_match
 from ..config import settings
 from ..guardrails import GuardrailError, sanitize_opportunity
 from ..http.errors import SafeHTTPError
 from ..http.providers import ProviderInputError
 from ..matching.ranker import rank
-from ..models import Opportunity, OpportunityIn, RankedOpportunity, ResumeProfile
+from ..models import (
+    Application,
+    ApplicationIn,
+    ApplicationStatus,
+    ApplicationUpdate,
+    DraftRequest,
+    DraftResult,
+    Opportunity,
+    OpportunityIn,
+    RankedOpportunity,
+    ResumeProfile,
+)
 from ..observability.metrics import (
     GUARDRAIL_BLOCKS,
     INGESTED,
@@ -522,6 +533,55 @@ def create_app() -> FastAPI:
         """Run one discovery pass; omitted fields come from the stored profile."""
         profile, sources = _resolve_profile_sources(req.profile, req.sources)
         return await _run_pipeline(profile, sources, req.limit, req.explain_top_n)
+
+    @application.post("/applications", response_model=Application)
+    def add_application(req: ApplicationIn) -> dict[str, Any]:
+        if db.get_opportunity(req.opportunity_id) is None:
+            raise HTTPException(404, "Opportunity not found")
+        row = db.upsert_application(req.opportunity_id, req.status, req.notes)
+        db.log_event(
+            "application_upserted", {"opportunity_id": req.opportunity_id, "status": req.status}
+        )
+        return Application(**row).model_dump(mode="json")
+
+    @application.get("/applications", response_model=list[Application])
+    def get_applications(
+        status: ApplicationStatus | None = Query(default=None),  # noqa: B008
+    ) -> list[dict[str, Any]]:
+        return [Application(**row).model_dump(mode="json") for row in db.list_applications(status)]
+
+    @application.patch("/applications/{application_id}", response_model=Application)
+    def update_application(application_id: int, req: ApplicationUpdate) -> dict[str, Any]:
+        row = db.update_application(application_id, status=req.status, notes=req.notes)
+        if row is None:
+            raise HTTPException(404, "Application not found")
+        db.log_event("application_updated", {"id": application_id, "status": row["status"]})
+        return Application(**row).model_dump(mode="json")
+
+    @application.delete("/applications/{application_id}")
+    def delete_application(application_id: int) -> dict[str, Any]:
+        if not db.delete_application(application_id):
+            raise HTTPException(404, "Application not found")
+        return {"status": "deleted", "id": application_id}
+
+    @application.post("/applications/draft", response_model=DraftResult)
+    async def create_draft(req: DraftRequest) -> DraftResult:
+        row = db.get_opportunity(req.opportunity_id)
+        if row is None:
+            raise HTTPException(404, "Opportunity not found")
+        profile = req.profile
+        if profile is None:
+            stored = db.get_search_profile()
+            profile = (
+                ResumeProfile.model_validate(stored["profile"]) if stored else ResumeProfile()
+            )
+        opportunity = Opportunity(**row)
+        match = rank(profile, opportunity)
+        return await draft_application(
+            profile.model_dump(mode="json"),
+            opportunity.model_dump(mode="json"),
+            match.model_dump(mode="json"),
+        )
 
     return application
 

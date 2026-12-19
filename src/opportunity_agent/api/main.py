@@ -352,7 +352,10 @@ async def _discovery_loop(interval_seconds: int) -> None:
         try:
             await _discovery_once()
         except Exception as exc:  # noqa: BLE001 - the loop must survive a failed pass
-            db.log_event("discovery_failed", {"error": type(exc).__name__})
+            try:
+                db.log_event("discovery_failed", {"error": type(exc).__name__})
+            except Exception:  # noqa: BLE001, S110 - logging must not kill the loop either
+                pass
 
 
 def create_app() -> FastAPI:

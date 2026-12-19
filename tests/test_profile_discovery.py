@@ -1,6 +1,8 @@
 import asyncio
 
+from opportunity_agent import db
 from opportunity_agent.api import main as api_main
+from opportunity_agent.config import settings
 from opportunity_agent.models import ListingIdentity
 from opportunity_agent.providers import Job, Provider, ProviderRegistry, SourceEntry
 
@@ -111,7 +113,11 @@ def test_discovery_once_without_stored_profile(client):
     assert asyncio.run(api_main._discovery_once()) is None
 
 
-def test_discovery_loop_repeats_and_survives_failures(monkeypatch):
+def test_discovery_loop_repeats_and_survives_failures(tmp_path, monkeypatch):
+    # The loop logs failures to the events table; give it an initialized DB
+    # instead of relying on whatever the ambient DATABASE_URL points at.
+    monkeypatch.setattr(settings, "database_url", f"sqlite:///{tmp_path / 'loop.db'}")
+    db.init_db()
     calls = []
     real_sleep = asyncio.sleep
 

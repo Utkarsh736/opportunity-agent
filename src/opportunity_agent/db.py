@@ -67,6 +67,11 @@ def init_db() -> None:
           id INTEGER PRIMARY KEY, case_name TEXT NOT NULL, metric TEXT NOT NULL,
           value REAL NOT NULL, details TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE TABLE IF NOT EXISTS search_profile (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          profile_json TEXT NOT NULL, sources_json TEXT NOT NULL DEFAULT '[]',
+          updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
         """)
         _ensure_column(conn, "opportunities", "raw_description", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "opportunities", "integrity_findings", "TEXT NOT NULL DEFAULT '[]'")
@@ -225,6 +230,32 @@ def mark_missing_closed(source: str, seen_urls: Iterable[str]) -> int:
                 (oid,),
             )
     return len(missing_ids)
+
+
+def get_search_profile() -> dict | None:
+    """Return the single stored search profile (preferences + sources), if any."""
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM search_profile WHERE id = 1").fetchone()
+    if row is None:
+        return None
+    obj = dict(row)
+    obj["profile"] = _json_load(obj.pop("profile_json"), {})
+    obj["sources"] = _json_load(obj.pop("sources_json"), [])
+    return obj
+
+
+def save_search_profile(profile: dict, sources: list) -> dict:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO search_profile (id, profile_json, sources_json, updated_at) "
+            "VALUES (1, ?, ?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(id) DO UPDATE SET profile_json = excluded.profile_json, "
+            "sources_json = excluded.sources_json, updated_at = CURRENT_TIMESTAMP",
+            (json.dumps(profile), json.dumps(sources)),
+        )
+    stored = get_search_profile()
+    assert stored is not None
+    return stored
 
 
 def log_event(event_type: str, event_data: dict) -> None:

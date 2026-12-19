@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 import time
@@ -147,7 +148,18 @@ class RequestSizeLimitMiddleware:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
-    yield
+    task: asyncio.Task | None = None
+    if settings.discovery_interval_seconds > 0:
+        task = asyncio.create_task(_discovery_loop(settings.discovery_interval_seconds))
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 class IngestRequest(BaseModel):
@@ -169,12 +181,22 @@ class WorkflowSource(BaseModel):
 
 
 class WorkflowRequest(BaseModel):
+    """Profile/sources may be omitted to fall back to the stored search profile."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    profile: ResumeProfile | None = None
+    # None means "use stored sources"; an explicit [] means "no discovery".
+    sources: list[WorkflowSource] | None = Field(default=None, max_length=20)
+    limit: int = Field(default=100, ge=1, le=500)
+    explain_top_n: int = Field(default=5, ge=0, le=10)
+
+
+class StoredProfileRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     profile: ResumeProfile
     sources: list[WorkflowSource] = Field(default_factory=list, max_length=20)
-    limit: int = Field(default=100, ge=1, le=500)
-    explain_top_n: int = Field(default=5, ge=0, le=10)
 
 
 OpportunityStatus = Literal["active", "closed", "expired"]
@@ -206,6 +228,122 @@ def _persist_items(items: list[Any], close_source: str | None) -> dict[str, int]
     return {"created": created, "updated": updated, "closed": closed}
 
 
+def _resolve_profile_sources(
+    profile: ResumeProfile | None, sources: list[WorkflowSource] | None
+) -> tuple[ResumeProfile, list[WorkflowSource]]:
+    """Fall back to the stored search profile for anything omitted."""
+    stored = db.get_search_profile()
+    resolved_profile = profile
+    if resolved_profile is None and stored is not None:
+        resolved_profile = ResumeProfile.model_validate(stored["profile"])
+    resolved_sources = sources
+    if resolved_sources is None:
+        resolved_sources = (
+            [WorkflowSource.model_validate(s) for s in stored["sources"]]
+            if stored is not None
+            else []
+        )
+    if resolved_profile is None:
+        raise HTTPException(
+            422, "No profile supplied and no stored search profile exists; PUT /profile first"
+        )
+    return resolved_profile, resolved_sources
+
+
+async def _discover(sources: list[WorkflowSource]) -> list[dict[str, Any]]:
+    source_results: list[dict[str, Any]] = []
+    for source in sources:
+        provider_name = source.provider or "auto"
+        try:
+            entry = SourceEntry(
+                provider=source.provider,
+                company=source.company,
+                board_slug=source.board_or_slug,
+                url=source.url,
+            )
+            provider = registry.resolve(entry)
+            provider_name = provider.id
+            jobs = await provider.fetch(entry)
+            fetched = [job.to_opportunity() for job in jobs]
+            close_source = fetched[0].source if fetched else f"{provider.id}:{entry.board_slug}"
+            counts = _persist_items(fetched, close_source)
+            source_results.append({"provider": provider_name, "fetched": len(fetched), **counts})
+        except ProviderInputError:
+            source_results.append({"provider": provider_name, "error": "invalid_provider_input"})
+        except SafeHTTPError as exc:
+            source_results.append({"provider": provider_name, "error": exc.code})
+        except Exception as exc:  # noqa: BLE001 - isolate a single failing source
+            source_results.append({"provider": provider_name, "error": type(exc).__name__})
+    return source_results
+
+
+def _ranked_rows(profile: ResumeProfile, limit: int) -> list[dict[str, Any]]:
+    started = time.perf_counter()
+    results = []
+    # Rank every active listing first; ``limit`` applies to the ranked
+    # output, not to retrieval, so older relevant rows are not cut unseen.
+    for row in db.list_opportunities(_RANK_SCAN_LIMIT, status="active"):
+        if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
+            continue
+        opportunity = Opportunity(**row)
+        result = rank(profile, opportunity)
+        results.append(RankedOpportunity(opportunity=opportunity, match=result).model_dump(mode="json"))
+    results.sort(key=lambda x: x["match"]["score"], reverse=True)
+    results = results[:limit]
+    RANK_LATENCY.observe(time.perf_counter() - started)
+    db.log_event("ranking_completed", {"count": len(results), "profile_skills": len(profile.skills)})
+    return results
+
+
+async def _run_pipeline(
+    profile: ResumeProfile, sources: list[WorkflowSource], limit: int, explain_top_n: int
+) -> dict[str, Any]:
+    """Discovery -> guardrails/dedup/lifecycle -> rank -> optional explanations."""
+    source_results = await _discover(sources)
+    ranked = _ranked_rows(profile, limit)
+    explanations = 0
+    max_explanations = max(0, min(explain_top_n, settings.llm_max_explanations))
+    for row in ranked[:max_explanations]:
+        try:
+            explanation = await explain_match(
+                profile.model_dump(), row["opportunity"], row["match"]
+            )
+            if explanation:
+                row["llm_explanation"] = explanation
+                explanations += 1
+        except Exception:  # noqa: BLE001 - explanations are optional and must not fail the run
+            row["llm_explanation"] = None
+    db.log_event(
+        "workflow_completed",
+        {"sources": len(sources), "ranked": len(ranked), "explanations": explanations},
+    )
+    return {
+        "workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],
+        "sources": source_results,
+        "ranked_count": len(ranked),
+        "llm_explanations": explanations,
+        "results": ranked,
+    }
+
+
+async def _discovery_once() -> dict[str, Any] | None:
+    """One recurring-discovery pass over the stored profile, if one exists."""
+    stored = db.get_search_profile()
+    if stored is None:
+        return None
+    profile, sources = _resolve_profile_sources(None, None)
+    return await _run_pipeline(profile, sources, limit=100, explain_top_n=0)
+
+
+async def _discovery_loop(interval_seconds: int) -> None:
+    while True:
+        await asyncio.sleep(interval_seconds)
+        try:
+            await _discovery_once()
+        except Exception as exc:  # noqa: BLE001 - the loop must survive a failed pass
+            db.log_event("discovery_failed", {"error": type(exc).__name__})
+
+
 def create_app() -> FastAPI:
     application = FastAPI(
         title="Opportunity Agent API",
@@ -223,7 +361,7 @@ def create_app() -> FastAPI:
             CORSMiddleware,
             allow_origins=origins,
             allow_credentials=False,
-            allow_methods=["GET", "POST"],
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
             allow_headers=["Authorization", "Content-Type", "X-API-Token"],
             max_age=600,
         )
@@ -350,86 +488,40 @@ def create_app() -> FastAPI:
         )
         return {"provider": provider.id, "fetched": len(items), **counts}
 
+    @application.get("/profile")
+    def get_profile() -> dict[str, Any]:
+        stored = db.get_search_profile()
+        if stored is None:
+            raise HTTPException(404, "No stored search profile")
+        return stored
+
+    @application.put("/profile")
+    def put_profile(req: StoredProfileRequest) -> dict[str, Any]:
+        stored = db.save_search_profile(
+            req.profile.model_dump(mode="json"),
+            [s.model_dump(mode="json") for s in req.sources],
+        )
+        db.log_event("search_profile_saved", {"sources": len(req.sources)})
+        return stored
+
     @application.post("/rank")
     def rank_opportunities(
         profile: ResumeProfile,
         limit: int = Query(default=100, ge=1, le=500),
     ) -> list[dict[str, Any]]:
-        started = time.perf_counter()
-        results = []
-        # Rank every active listing first; ``limit`` applies to the ranked
-        # output, not to retrieval, so older relevant rows are not cut unseen.
-        for row in db.list_opportunities(_RANK_SCAN_LIMIT, status="active"):
-            if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
-                continue
-            opportunity = Opportunity(**row)
-            result = rank(profile, opportunity)
-            results.append(
-                RankedOpportunity(opportunity=opportunity, match=result).model_dump(mode="json")
-            )
-        results.sort(key=lambda x: x["match"]["score"], reverse=True)
-        results = results[:limit]
-        RANK_LATENCY.observe(time.perf_counter() - started)
-        db.log_event(
-            "ranking_completed",
-            {"count": len(results), "profile_skills": len(profile.skills)},
-        )
-        return results
+        return _ranked_rows(profile, limit)
 
     @application.post("/workflow/run")
     async def run_workflow(req: WorkflowRequest) -> dict[str, Any]:
         """Orchestrate discovery -> guardrails/dedup -> match/rank -> optional explanations."""
-        source_results: list[dict[str, Any]] = []
-        for source in req.sources:
-            provider_name = source.provider or "auto"
-            try:
-                entry = SourceEntry(
-                    provider=source.provider,
-                    company=source.company,
-                    board_slug=source.board_or_slug,
-                    url=source.url,
-                )
-                provider = registry.resolve(entry)
-                provider_name = provider.id
-                jobs = await provider.fetch(entry)
-                fetched = [job.to_opportunity() for job in jobs]
-                close_source = (
-                    fetched[0].source if fetched else f"{provider.id}:{entry.board_slug}"
-                )
-                counts = _persist_items(fetched, close_source)
-                source_results.append(
-                    {"provider": provider_name, "fetched": len(fetched), **counts}
-                )
-            except ProviderInputError:
-                source_results.append({"provider": provider_name, "error": "invalid_provider_input"})
-            except SafeHTTPError as exc:
-                source_results.append({"provider": provider_name, "error": exc.code})
-            except Exception as exc:  # noqa: BLE001 - isolate a single failing source
-                source_results.append({"provider": provider_name, "error": type(exc).__name__})
-        ranked = rank_opportunities(req.profile, req.limit)
-        explanations = 0
-        max_explanations = max(0, min(req.explain_top_n, settings.llm_max_explanations))
-        for row in ranked[:max_explanations]:
-            try:
-                explanation = await explain_match(
-                    req.profile.model_dump(), row["opportunity"], row["match"]
-                )
-                if explanation:
-                    row["llm_explanation"] = explanation
-                    explanations += 1
-            except Exception:  # noqa: BLE001 - explanations are optional and must not fail the run
-                row["llm_explanation"] = None
-        db.log_event(
-            "workflow_completed",
-            {"sources": len(req.sources), "ranked": len(ranked), "explanations": explanations},
-        )
-        return {
-            "workflow": ["discover", "validate_and_deduplicate", "rank", "optional_explain"],
-            "sources": source_results,
-            "ranked_count": len(ranked),
-            "llm_explanations": explanations,
-            "results": ranked,
-        }
+        profile, sources = _resolve_profile_sources(req.profile, req.sources)
+        return await _run_pipeline(profile, sources, req.limit, req.explain_top_n)
+
+    @application.post("/discovery/run")
+    async def run_discovery(req: WorkflowRequest) -> dict[str, Any]:
+        """Run one discovery pass; omitted fields come from the stored profile."""
+        profile, sources = _resolve_profile_sources(req.profile, req.sources)
+        return await _run_pipeline(profile, sources, req.limit, req.explain_top_n)
 
     return application
 

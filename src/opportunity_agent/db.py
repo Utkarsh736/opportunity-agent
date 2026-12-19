@@ -245,7 +245,7 @@ def list_opportunities(
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with connect() as conn:
         rows = conn.execute(
-            f"SELECT * FROM opportunities {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM opportunities {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
             (*params, limit, offset),
         ).fetchall()
     return [_row_to_dict(row) for row in rows]

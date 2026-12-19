@@ -50,8 +50,49 @@ def _save_sources(sources: list[dict[str, Any]]) -> None:
     except requests.RequestException as e: st.error(str(e))
 
 
+EXAMPLE_PROFILES: list[dict[str, Any]] = [
+    {
+        "label": "ML Engineer (India / Remote)",
+        "session": {
+            "headline": "Applied AI/ML Engineer",
+            "skills": "Python, PyTorch, NLP, RAG, LLMs, FastAPI",
+            "experience": "Built ML and LLM applications; RAG and agentic systems.",
+            "preferred_roles": "AI/ML Engineer, Data Scientist",
+            "locations": "India, Remote",
+            "work_types": "full-time, contract",
+            "min_score": 0.25,
+            "discovery_sources": "",
+        },
+    },
+    {
+        "label": "Freelance Data Scientist (Remote)",
+        "session": {
+            "headline": "Freelance Data Scientist",
+            "skills": "Python, pandas, SQL, machine learning, dashboards",
+            "experience": "Delivered analytics and ML projects for clients; clear stakeholder reporting.",
+            "preferred_roles": "Data Scientist, Analytics Engineer",
+            "locations": "Remote",
+            "work_types": "freelance, contract",
+            "min_score": 0.25,
+            "discovery_sources": "",
+        },
+    },
+]
+
 stored = _load_stored_profile()
 saved = (stored or {}).get("profile") or {}
+if stored is None:
+    st.info(
+        "No saved profile yet. Load an example below (or fill in the sidebar), "
+        "add at least one discovery source, then click **Save profile and sources**."
+    )
+    example_cols = st.columns(len(EXAMPLE_PROFILES))
+    for i, example in enumerate(EXAMPLE_PROFILES):
+        if example_cols[i].button(f"Load example: {example['label']}", key=f"example_{i}"):
+            for key, value in example["session"].items():
+                if value is not None:
+                    st.session_state[key] = value
+            st.rerun()
 with st.sidebar:
     st.header("Your profile")
     if stored:
@@ -261,6 +302,7 @@ if st.button("Rank all opportunities", type="primary"):
         response = requests.post(f"{API_URL}/rank", params={"limit": 500}, json=profile, timeout=60)
         response.raise_for_status()
         st.session_state["ranked_rows"] = response.json()
+        st.session_state["results_page"] = 0
         st.session_state["results_caption"] = "Ranked opportunities (dismissed listings excluded)"
     except requests.RequestException as e: st.error(f"API unavailable: {e}")
 st.subheader("Application pipeline")
@@ -309,6 +351,7 @@ if st.button("Run discovery now (saved profile + sources)"):
         body = response.json()
         st.session_state["discovery_sources"] = body["sources"]
         st.session_state["ranked_rows"] = body["results"]
+        st.session_state["results_page"] = 0
         st.session_state["results_caption"] = "Discovery results (dismissed listings excluded)"
     except requests.RequestException as e: st.error(f"API unavailable: {e}")
 st.subheader("Today's digest")
@@ -362,4 +405,29 @@ if st.session_state.get("discovery_sources"):
 if st.session_state.get("ranked_rows") is not None:
     st.subheader("Results")
     if st.session_state.get("results_caption"): st.caption(st.session_state["results_caption"])
-    _show_rows(st.session_state["ranked_rows"])
+    all_rows = st.session_state["ranked_rows"]
+    filter_cols = st.columns(3)
+    search_text = filter_cols[0].text_input("Search title/company", key="results_search")
+    selected_types = filter_cols[1].multiselect(
+        "Opportunity types", ["job", "freelance", "contract", "internship"],
+        default=["job", "freelance", "contract", "internship"], key="results_types",
+    )
+    results_min_score = filter_cols[2].slider("Minimum score shown", 0.0, 1.0, 0.0, 0.05, key="results_min_score")
+    filtered_rows = [
+        row for row in all_rows
+        if row["opportunity"]["opportunity_type"] in selected_types
+        and row["match"]["score"] >= results_min_score
+        and search_text.lower() in f"{row['opportunity']['title']} {row['opportunity']['company']}".lower()
+    ]
+    page_size = st.selectbox("Results per page", [5, 10, 25], index=1, key="results_page_size")
+    page_count = max(1, -(-len(filtered_rows) // page_size))
+    page = min(st.session_state.get("results_page", 0), page_count - 1)
+    nav_cols = st.columns(3)
+    if nav_cols[0].button("Previous page", key="results_prev", disabled=page <= 0):
+        page = max(0, page - 1)
+    if nav_cols[1].button("Next page", key="results_next", disabled=page >= page_count - 1):
+        page = min(page_count - 1, page + 1)
+    st.session_state["results_page"] = page
+    start = page * page_size
+    st.caption(f"Showing {start + 1 if filtered_rows else 0}–{min(start + page_size, len(filtered_rows))} of {len(filtered_rows)} filtered results (page {page + 1}/{page_count})")
+    _show_rows(filtered_rows[start:start + page_size])

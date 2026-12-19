@@ -306,7 +306,12 @@ async def _discover(sources: list[WorkflowSource]) -> list[dict[str, Any]]:
     return source_results
 
 
-def _ranked_rows(profile: ResumeProfile, limit: int) -> list[dict[str, Any]]:
+def _ranked_rows(
+    profile: ResumeProfile,
+    limit: int,
+    min_score: float | None = None,
+    opportunity_type: str | None = None,
+) -> list[dict[str, Any]]:
     started = time.perf_counter()
     results = []
     # Rank every active listing first; ``limit`` applies to the ranked
@@ -316,8 +321,12 @@ def _ranked_rows(profile: ResumeProfile, limit: int) -> list[dict[str, Any]]:
             continue
         if row["opportunity_type"] not in {"job", "freelance", "contract", "internship"}:
             continue
+        if opportunity_type and row["opportunity_type"] != opportunity_type:
+            continue
         opportunity = Opportunity(**row)
         result = rank(profile, opportunity)
+        if min_score is not None and result.score < min_score:
+            continue
         results.append(RankedOpportunity(opportunity=opportunity, match=result).model_dump(mode="json"))
     results.sort(key=lambda x: x["match"]["score"], reverse=True)
     results = results[:limit]
@@ -590,8 +599,10 @@ def create_app() -> FastAPI:
     def rank_opportunities(
         profile: ResumeProfile,
         limit: int = Query(default=100, ge=1, le=500),
+        min_score: float | None = Query(default=None, ge=0.0, le=1.0),
+        opportunity_type: str | None = Query(default=None, max_length=50),
     ) -> list[dict[str, Any]]:
-        return _ranked_rows(profile, limit)
+        return _ranked_rows(profile, limit, min_score=min_score, opportunity_type=opportunity_type)
 
     @application.post("/workflow/run")
     async def run_workflow(req: WorkflowRequest) -> dict[str, Any]:
